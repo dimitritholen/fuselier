@@ -704,10 +704,13 @@ def hook_args(runner):
     return [Path(sys.executable).as_posix(), "-I", "-S", runner.as_posix(), "stop"]
 
 
-def stop_handler(runner):
+def stop_handler(runner, powershell=False):
     args = hook_args(runner)
     command = subprocess.list2cmdline(args) if os.name == "nt" else shlex.join(args)
-    return {"type": "command", "command": command, "timeout": 120}
+    handler = {"type": "command", "command": command, "timeout": 120}
+    if powershell and os.name == "nt" and command.startswith('"'):
+        handler["commandWindows"] = "& " + command
+    return handler
 
 
 def instructions(runner, extension):

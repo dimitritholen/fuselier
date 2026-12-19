@@ -551,8 +551,8 @@ class Installer(unittest.TestCase):
     def digest(plan):
         return plan.rsplit("digest\t", 1)[1].strip()
 
-    def tools(self, *args, ok=True):
-        result = subprocess.run([sys.executable, "-I", "-S", "-B", str(self.source / "tools.py"), *args], env=self.env,
+    def tools(self, *args, ok=True, python=sys.executable):
+        result = subprocess.run([python, "-I", "-S", "-B", str(self.source / "tools.py"), *args], env=self.env,
                                 capture_output=True, text=True, encoding="utf-8", cwd=self.home)
         self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
         return result.stdout + result.stderr
@@ -652,6 +652,139 @@ class Installer(unittest.TestCase):
         project = self.project(name=f"project for {len(name)}")
         plan = self.tools("plan", "Balanced", str(project), clients)
         return self.tools("apply", "Balanced", str(project), clients, self.digest(plan))
+
+    def spaced_python(self):
+        venv = self.home.parent / "Anna Lee" / "venv"
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True, capture_output=True)
+        return str(venv / "Scripts" / "python.exe")
+
+    def codex_setup(self, python, check=True):
+        project = self.project()
+        self.stage(project, "say.py", "print('say.py ran')\nraise SystemExit(1)\n")
+        plan = self.tools("plan", "Balanced", str(project), "claude,codex", python=python)
+        self.assertIn("Codex CLI: Added", self.tools("apply", "Balanced", str(project), "claude,codex", self.digest(plan),
+                                                     python=python))
+        if check:
+            self.enable_check(project, python)
+        return project
+
+    def enable_check(self, project, python):
+        subprocess.run([python, "-X", "utf8", "-I", "-S", str(self.source / "checks.py"), "enable", "--dev"], cwd=project,
+                       env=self.env, input=json.dumps([".", "*", python, "say.py"]) + "\n\nyes\n", text=True,
+                       capture_output=True, check=True)
+        (project / "notes.txt").write_text("edited\n")
+
+    def codex_entry(self):
+        return json.loads((self.home / ".codex/hooks.json").read_bytes())["hooks"]["Stop"]
+
+    def codex_handler(self):
+        return next(group["hooks"][0] for group in self.codex_entry() if "checks.py" in group["hooks"][0]["command"])
+
+    def run_codex_hook(self, project, shell="powershell.exe"):
+        handler = self.codex_handler()
+        script = (handler.get("commandWindows", handler["command"])
+                  + "\nif ($?) { exit 0 }\nif ($LASTEXITCODE) { exit $LASTEXITCODE }\nexit 1")
+        event = json.dumps(dict(cwd=str(project), hook_event_name="Stop", stop_hook_active=False))
+        result = subprocess.run([shell, "-NoProfile", "-Command", script], input=event, cwd=project, env=self.env,
+                                capture_output=True, text=True, encoding="utf-8", errors="replace")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("warning", result.stdout)
+
+    def previous_codex_entry(self, receipt=True):
+        state = next(self.home.glob(".fuselier/*/checks.py")).parent
+        previous = {"hooks": [{k: v for k, v in self.codex_handler().items() if k != "commandWindows"}]}
+        user = {"hooks": [{"type": "command", "command": "echo user"}]}
+        (self.home / ".codex/hooks.json").write_text(json.dumps({"hooks": {"Stop": [user, previous, user]}}))
+        marker = next(state.glob("codex-*.hook"))
+        if receipt:
+            marker.write_text(hashlib.sha256(json.dumps(previous, sort_keys=True).encode()).hexdigest())
+        else:
+            marker.unlink()
+        return previous
+
+    @unittest.skipUnless(os.name == "nt", "Codex uses PowerShell for hooks on Windows")
+    def test_codex_hook_runs_in_powershell_with_a_spaced_python(self):
+        project = self.codex_setup(self.spaced_python())
+        claude = json.loads((self.home / ".claude/settings.json").read_bytes())["hooks"]["Stop"][-1]["hooks"][0]
+        self.assertNotIn("commandWindows", claude)
+        for shell in ["powershell.exe", *filter(None, [shutil.which("pwsh")])]:
+            self.run_codex_hook(project, shell)
+        self.assertTrue(self.codex_entry()[-1]["hooks"][0]["commandWindows"].startswith('& "'))
+
+    @unittest.skipUnless(os.name == "nt", "Codex uses PowerShell for hooks on Windows")
+    def test_previous_codex_hook_is_updated_in_place(self):
+        python = self.spaced_python()
+        project = self.codex_setup(python, check=False)
+        current = self.codex_entry()[-1]
+        self.previous_codex_entry()
+        plan = self.tools("plan", "Balanced", str(project), "claude,codex", python=python)
+        self.assertIn("hooks.json (updated Codex CLI completion hook)", plan)
+        self.assertIn("settings.json (Claude Code completion hook)", plan)
+        result = self.tools("apply", "Balanced", str(project), "claude,codex", self.digest(plan), python=python)
+        self.assertIn("Codex CLI: Updated. Restart and review host approval", result)
+        self.assertEqual(self.codex_entry()[1], current)
+        self.assertEqual(self.codex_entry()[0], self.codex_entry()[2])
+        self.enable_check(project, python)
+        self.run_codex_hook(project)
+        self.previous_codex_entry()
+        review = subprocess.run([python, "-I", "-S", "-B", str(self.source / "tools.py")], input=f"3\n{project}\n4\n1\n2\nyes\n",
+                                env=self.env, capture_output=True, text=True, encoding="utf-8", cwd=self.home).stdout
+        self.assertIn("Update one completion hook in", review)
+        self.assertIn("Adds a PowerShell form for Codex on Windows: & ", review)
+        self.assertIn("Updated. Restart and review host approval", review)
+        self.assertEqual(self.codex_entry()[1], current)
+
+    def test_codex_hook_without_a_space_is_unchanged(self):
+        project = self.codex_setup(sys.executable, check=False)
+        before = (self.home / ".codex/hooks.json").read_bytes()
+        self.assertNotIn(b"commandWindows", before)
+        plan = self.tools("plan", "Balanced", str(project), "claude,codex")
+        self.assertIn("hooks.json (Codex CLI completion hook)", plan)
+        self.assertIn("Codex CLI: Already present", self.tools("apply", "Balanced", str(project), "claude,codex",
+                                                               self.digest(plan)))
+        self.assertEqual((self.home / ".codex/hooks.json").read_bytes(), before)
+
+    @unittest.skipUnless(os.name == "nt", "Codex uses PowerShell for hooks on Windows")
+    def test_foreign_or_edited_codex_entry_stays_a_conflict(self):
+        python = self.spaced_python()
+        project = self.codex_setup(python, check=False)
+        self.previous_codex_entry(receipt=False)
+        foreign = (self.home / ".codex/hooks.json").read_bytes()
+        plan = self.tools("plan", "Balanced", str(project), "claude,codex", python=python)
+        result = self.tools("apply", "Balanced", str(project), "claude,codex", self.digest(plan), python=python)
+        self.assertIn("Codex CLI: Skipped. conflicting entry or receipt", result)
+        self.assertEqual((self.home / ".codex/hooks.json").read_bytes(), foreign)
+        state = next(self.home.glob(".fuselier/*/checks.py")).parent
+        previous = json.loads(foreign)["hooks"]["Stop"][1]
+        edited = {"hooks": [dict(previous["hooks"][0], timeout=60)]}
+        (self.home / ".codex/hooks.json").write_text(json.dumps({"hooks": {"Stop": [edited]}}))
+        marker = hashlib.sha256(os.fsencode(str(self.home / ".codex/hooks.json"))).hexdigest()
+        (state / f"codex-{marker}.hook").write_text(hashlib.sha256(json.dumps(previous, sort_keys=True).encode()).hexdigest())
+        plan = self.tools("plan", "Balanced", str(project), "claude,codex", python=python)
+        result = self.tools("apply", "Balanced", str(project), "claude,codex", self.digest(plan), python=python)
+        self.assertIn("Codex CLI: Skipped. conflicting entry or receipt", result)
+
+    @unittest.skipUnless(os.name == "nt", "Codex uses PowerShell for hooks on Windows")
+    def test_codex_hook_change_after_the_summary_is_refused(self):
+        python = self.spaced_python()
+        project = self.codex_setup(python, check=False)
+        plan = self.tools("plan", "Balanced", str(project), "claude,codex", python=python)
+        self.previous_codex_entry()
+        changed = (self.home / ".codex/hooks.json").read_bytes()
+        result = self.tools("apply", "Balanced", str(project), "claude,codex", self.digest(plan), python=python, ok=False)
+        self.assertIn("changed after the summary", result)
+        self.assertEqual((self.home / ".codex/hooks.json").read_bytes(), changed)
+
+    @unittest.skipUnless(os.name == "nt", "Codex uses PowerShell for hooks on Windows")
+    def test_codex_hook_in_powershell_form_can_be_removed(self):
+        python = self.spaced_python()
+        project = self.codex_setup(python)
+        self.assertIn("commandWindows", self.codex_entry()[-1]["hooks"][0])
+        review = subprocess.run([python, "-I", "-S", "-B", str(self.source / "tools.py")], input=f"3\n{project}\n4\n2\n2\nyes\n",
+                                env=self.env, capture_output=True, text=True, encoding="utf-8", cwd=self.home).stdout
+        self.assertIn("Removed", review)
+        self.assertEqual(self.codex_entry(), [])
+        self.assertEqual(list(self.home.glob(".fuselier/*/codex-*.hook")), [])
 
     def test_completion_hook_allows_letters_and_refuses_shell_characters(self):
         self.assertIn("Hook\tClaude Code: Added", self.apply_with_home("Jos\u00e9 \u6771\u4eac"))
