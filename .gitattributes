@@ -1,0 +1,4 @@
+install.sh text eol=lf
+uninstall.sh text eol=lf
+AGENTS.md text eol=lf
+.agents/skills/**/SKILL.md text eol=lf

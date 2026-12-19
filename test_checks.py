@@ -1,0 +1,1324 @@
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+class Checks(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="fuselier test ")
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        self.root = home / "repo"
+        self.root.mkdir()
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        self.env.update(HOME=str(home), USERPROFILE=str(home), XDG_CONFIG_HOME=str(home),
+                        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, LOG=str(home / "log"))
+        self.tool = home / "checks.py"
+        self.tool.write_bytes(Path(__file__).with_name("checks.py").read_bytes())
+        self.git("init", "-q")
+        self.git("config", "user.name", "Test")
+        self.git("config", "user.email", "test@example.invalid")
+        self.hook = self.root / ".git/hooks/pre-commit"
+
+    def call(self, *args, answer="", ok=True):
+        result = subprocess.run(args, input=answer, cwd=self.root, env=self.env, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertEqual(result.returncode == 0, ok, result.stdout)
+        return result.stdout
+
+    def git(self, *args, **kwargs):
+        return self.call("git", *args, **kwargs)
+
+    def cli(self, *args, **kwargs):
+        return self.call(sys.executable, "-I", "-S", self.tool, *args, **kwargs)
+
+    def stage(self, name, text):
+        path = self.root / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_text(text, encoding="utf-8")
+        self.git("add", name)
+        return path
+
+    def wizard(self, answer="", ok=True):
+        return self.call(sys.executable, "-I", "-S", "-B", Path(__file__).resolve().with_name("tools.py"),
+                         self.root, answer=answer, ok=ok)
+
+    def test_guided_hooks(self):
+        home = self.root.parent
+        claude = home / "my claude"
+        codex = home / "my codex"
+        self.env.update(CLAUDE_CONFIG_DIR=str(claude), CODEX_HOME=str(codex))
+        claude.mkdir()
+        codex.mkdir()
+        settings, hooks = claude / "settings.json", codex / "hooks.json"
+        existing = {"theme": "dark", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo user"}]}]}}
+        settings.write_text(json.dumps(existing))
+        hooks.write_text('{"hooks": {}, "hooks": {}}')
+        self.hook.write_bytes(b"#!/bin/sh\nexit 3\n")
+        self.stage("Makefile", "test:\n\texit 1\n")
+
+        def setup(answers):
+            return self.call(sys.executable, "-I", "-S", "-B", Path(__file__).resolve().with_name("tools.py"),
+                             answer=f"3\n{self.root}\n" + answers)
+
+        report = setup("3 4\n1 2\n\n2\n\n\nyes\n1\n1 2\nyes\nyes\n")
+        self.assertIn("duplicate settings keys", report)
+        self.assertEqual(hooks.read_text(), '{"hooks": {}, "hooks": {}}')
+        self.assertEqual(self.hook.read_bytes(), b"#!/bin/sh\nexit 3\n")
+        approval = json.loads(next(home.glob(".fuselier/*/approved.json")).read_bytes())
+        self.assertTrue(approval["manual"] and approval["dev"])
+        self.assertEqual(approval["learn"], [".json"])
+        installed = json.loads(settings.read_bytes())
+        self.assertEqual(installed["hooks"]["Stop"][:-1], existing["hooks"]["Stop"])
+        hooks.write_text(json.dumps(installed))
+        self.assertEqual(setup("4\n1\n1 2\n").count("Already present"), 2)
+        edited = settings.read_bytes().replace(b'"timeout": 120', b'"timeout": 10')
+        settings.write_bytes(edited)
+        setup("4\n2\n1 2\nyes\nyes\n")
+        self.assertEqual(settings.read_bytes(), edited)
+        self.assertEqual(json.loads(hooks.read_bytes()), installed)
+        settings.write_text(json.dumps(installed))
+        setup("4\n2\n1\nyes\n")
+        self.assertEqual(json.loads(settings.read_bytes()), existing)
+
+    def test_guided_system_offer(self):
+        home = self.root.parent
+        self.stage("go.mod", "module example")
+        manager = home / ("winget.exe" if os.name == "nt" else "brew" if sys.platform == "darwin" else "apt-get")
+        manager.write_bytes(b'#!/bin/sh\necho unexpected > "$LOG"\n')
+        manager.chmod(0o700)
+        if sys.platform == "linux" and os.geteuid():
+            (home / "sudo").write_bytes(b'#!/bin/sh\necho unexpected > "$LOG"\n')
+            (home / "sudo").chmod(0o700)
+        path = str(home)
+        if os.name == "nt":
+            path += os.pathsep + str(Path(shutil.which("git")).parent)
+        else:
+            (home / "git").symlink_to(shutil.which("git"))
+        self.env.update(PATH=path,
+                        CLAUDE_CONFIG_DIR=str(home / "my claude"))
+        report = self.call(sys.executable, "-I", "-S", "-B", Path(__file__).resolve().with_name("tools.py"),
+                           answer=f"1 3 4\n1 2\nyes\n{self.root}\n1\n1\nno\n")
+        self.assertIn(str(manager), report)
+        self.assertIn("Installs skipped", report)
+        self.assertFalse(Path(self.env["LOG"]).exists())
+        self.assertIn("Ready for claude, codex", report)
+        self.assertIn("Session skipped", report)
+        self.assertNotIn("checks.py", report)
+
+    def test_workspace_tools(self):
+        home = self.root.parent
+        self.stage("package.json", '{"workspaces":["apps/*"]}')
+        self.stage("package-lock.json", '{"packages":{"node_modules/eslint":{"version":"9.1.2"}}}')
+        manifest = self.stage("apps/a/package.json", json.dumps({
+            "scripts": {"lint": "eslint .", "postinstall": "exit 12"},
+            "devDependencies": {"eslint": "^9.1.0"}}))
+        manifest.write_text("unstaged edit")
+        for name in ("node", "npm"):
+            tool = home / (name + ".cmd" if os.name == "nt" else name)
+            tool.write_bytes(b'@if "%1"=="run" (eslint --version & exit /b)\r\n'
+                             b'@mkdir node_modules\\.bin\r\n@echo @echo lint ^> "%LOG%" > node_modules\\.bin\\eslint.cmd\r\n'
+                             if os.name == "nt" else
+                             b'#!/bin/sh\nif [ "$1" = run ]; then exec eslint --version; fi\n'
+                             b'mkdir -p node_modules/.bin\nprintf \'#!/bin/sh\\necho lint > "$LOG"\\n\' > node_modules/.bin/eslint\n'
+                             b'chmod +x node_modules/.bin/eslint\n')
+            tool.chmod(0o700)
+        self.env["PATH"] = str(home) + os.pathsep + str(Path(shutil.which("git")).parent)
+        preview = self.wizard("1\nno\n")
+        self.assertIn("eslint@9.1.2", preview)
+        self.assertIn("--ignore-scripts", preview)
+        self.assertIn("Optional JS/TS test", preview)
+        self.assertFalse((home / ".fuselier").exists())
+        self.wizard("1\nyes\n")
+        self.assertNotIn("1. Required by lint", self.wizard())
+        self.assertEqual(manifest.read_text(), "unstaged edit")
+        self.assertFalse(self.hook.exists())
+        self.cli("manual", answer="\n\nyes\n")
+        Path(self.env["LOG"]).write_text("")
+        self.cli("check")
+        self.assertEqual(Path(self.env["LOG"]).read_text().strip(), "lint")
+
+    def test_missing_after_install(self):
+        home = self.root.parent
+        self.stage("package.json", '{"packageManager":"npm@10.0.0","scripts":{"test":"vitest"}}')
+        for name in ("node", "npm"):
+            tool = home / (name + ".cmd" if os.name == "nt" else name)
+            tool.write_bytes(b"@exit /b 0\r\n" if os.name == "nt" else b"#!/bin/sh\nexit 0\n")
+            tool.chmod(0o700)
+        self.env["PATH"] = str(home) + os.pathsep + str(Path(shutil.which("git")).parent)
+        self.assertIn("still missing", self.wizard("1\nyes\n", ok=False))
+        self.assertFalse(list((home / ".fuselier").rglob("verified")))
+
+    def test_real_commit_and_snapshot(self):
+        self.stage("verify.py", "import pathlib, sys\nsys.exit(0 if pathlib.Path('price').read_text() == '42' else 7)")
+        price = self.stage("price", "<<<<<<< ours\n")
+        self.assertIn("no approval", self.cli("check", ok=False))
+        cmd = json.dumps([".", "price", sys.executable, "verify.py"])
+        self.cli("enable", answer=cmd + "\n\nyes\n")
+        self.assertIn("conflict marker", self.git("commit", "-m", "bad", ok=False))
+        self.stage("price", "41")
+        price.write_text("42")
+        self.assertIn("failed (7)", self.git("commit", "-m", "bad", ok=False))
+        self.stage("price", "42")
+        price.write_text("41")
+        self.git("commit", "-m", "good")
+        self.assertEqual(self.git("show", "HEAD:price"), "42")
+        self.assertEqual(price.read_text(), "41")
+
+    def test_workspace(self):
+        npm = self.root.parent / ("npm.cmd" if os.name == "nt" else "npm")
+        npm.write_bytes(b'@echo %cd% %* >> "%LOG%"\r\n' if os.name == "nt" else
+                        b'#!/bin/sh\necho "$PWD $*" >> "$LOG"\n')
+        npm.chmod(0o700)
+        self.env["PATH"] = str(npm.parent) + os.pathsep + self.env["PATH"]
+        self.stage("package.json", '{"workspaces":["apps/*"],"scripts":{"test":"exit 5"}}')
+        self.stage("package-lock.json", "{}")
+        self.stage("apps/a/package.json", '{"scripts":{"test":"echo ran > marker"}}')
+        self.stage("backend/Makefile", "test:\n\tfalse\n")
+        self.stage("backend/pytest.ini", "[pytest]\n")
+        self.stage("backend/main.py", "x = 0")
+        self.stage("apps/a/main.js", "0")
+        self.stage("apps/b/package.json", '{"scripts":{"lint":"exit 8"}}')
+        self.git("commit", "-qm", "base")
+        msg = self.cli("enable", answer="\n\nno\n", ok=False)
+        for word in ("Makefile target", "pytest config", "npm run test"):
+            self.assertIn(word, msg)
+        self.assertFalse(self.hook.exists())
+        log = Path(self.env["LOG"])
+        self.assertFalse(log.exists())
+        self.cli("enable", answer="\n\nyes\n")
+        self.stage("apps/a/readme.md", "doc")
+        self.assertIn("built-in only", self.cli("check"))
+        self.stage("apps/a/main.js", "1")
+        self.assertIn("1 project command(s) exited successfully", self.cli("check"))
+        self.assertIn("apps/a run test", log.read_text().replace("\\", "/"))
+        self.assertFalse((self.root / "apps/a/marker").exists())
+        self.git("commit", "-qm", "change")
+        self.git("mv", "apps/a/main.js", "apps/b/main.js")
+        self.assertIn("2 project command(s) exited successfully", self.cli("check"))
+        self.assertIn("apps/b run lint", log.read_text().replace("\\", "/"))
+        self.stage("apps/a/package.json", '{"scripts":{"test":"exit 2"}}')
+        self.assertIn("configuration changed", self.cli("check", ok=False))
+
+    def test_ownership(self):
+        self.hook.write_text("#!/bin/sh\nexit 3\n")
+        self.hook.chmod(0o700)
+        self.assertIn("preserving", self.cli("enable", ok=False))
+        self.cli("manual", answer="\nyes\n")
+        self.git("commit", "--allow-empty", "-m", "bad", ok=False)
+        self.cli("disable")
+        self.assertEqual(self.hook.read_text(), "#!/bin/sh\nexit 3\n")
+        self.hook.unlink()
+        self.git("config", "core.hooksPath", "custom")
+        self.assertIn("custom hooks", self.cli("enable", ok=False))
+        self.git("config", "--unset", "core.hooksPath")
+        self.cli("enable", answer="\nyes\n")
+        before = self.hook.read_bytes()
+        self.tool.write_bytes(self.tool.read_bytes() + b"\n")
+        self.git("commit", "--allow-empty", "-m", "old")
+        self.assertIn("runner changed", self.cli("check", ok=False))
+        self.cli("enable", answer="\nyes\n")
+        self.assertNotEqual(before, self.hook.read_bytes())
+        self.cli("disable")
+        self.assertFalse(self.hook.exists())
+        self.cli("enable", answer="\nyes\n")
+        self.hook.write_text("edited")
+        self.assertIn("edited", self.cli("disable", ok=False))
+        self.assertEqual(self.hook.read_text(), "edited")
+
+    def test_development(self):
+        self.cli("level", answer="3\nyes\n")
+        self.stage("verify.py", "from pathlib import Path\nassert Path('feature.py').read_text() == 'fixed', 'bad feature'")
+        self.stage(".gitignore", "ignored/\n")
+        self.git("commit", "-qm", "base")
+        cmd = json.dumps([".", "feature.py", sys.executable, "verify.py"])
+        self.cli("manual", answer=cmd + "\n\nyes\n")
+        self.assertIn("not approved", self.cli("work", ok=False))
+        setup = self.cli("manual", "--dev", "--fix-python", "feature.py", answer=cmd + "\n\nyes\n")
+        config = json.loads(next(line for line in setup.splitlines() if line.startswith('{"hooks"')))
+        runner = next((self.root.parent / ".fuselier").glob("*/checks.py"))
+        self.assertIn(runner.as_posix(), config["hooks"]["Stop"][0]["hooks"][0]["command"])
+        index = self.root / ".git/index"
+        before = index.read_bytes()
+        (self.root / "ignored").mkdir()
+        (self.root / "ignored/package.json").write_text("{}")
+        (self.root / "README.md").write_text("docs  ")
+        no_temp = ("import runpy, sys, tempfile; tempfile.tempdir = sys.argv[1]; "
+                   "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')")
+        self.assertIn("built-in only", self.call(sys.executable, "-I", "-S", "-c", no_temp, self.tool, "work"))
+        feature = self.root / "feature.py"
+        feature.write_text("bad")
+        event = dict(cwd=str(self.root), hook_event_name="Stop", stop_hook_active=False)
+        stop = [sys.executable, "-I", "-S", runner, "stop"]
+        response = json.loads(self.call(*stop, answer=json.dumps(event)))
+        self.assertEqual(response["decision"], "block")
+        self.assertIn("bad feature", response["reason"])
+        self.assertIn("no edits", self.call(*stop, answer=json.dumps(dict(event, stop_hook_active=True))))
+        feature.write_text('"""data  \ntext"""')
+        self.assertIn("changes Python syntax or data", self.cli("work", ok=False))
+        self.assertEqual(feature.read_text(), '"""data  \ntext"""')
+        feature.write_text("fixed  ")
+        success = json.loads(self.call(*stop, answer=json.dumps(event)))
+        self.assertNotIn("decision", success)
+        self.assertIn("trimmed", success["systemMessage"])
+        self.assertEqual(feature.read_text(), "fixed")
+        self.assertEqual((self.root / "README.md").read_text(), "docs  ")
+        (self.root / "package.json").write_text("{}")
+        self.assertIn("configuration changed", self.cli("work", ok=False))
+        self.assertEqual(before, index.read_bytes())
+        self.cli("disable")
+        self.assertFalse(runner.with_name("fuselier.ts").exists())
+
+    def test_levels(self):
+        self.stage("bad.py", "raise SystemExit(4)")
+        cmd = json.dumps([".", "*.py", sys.executable, "bad.py"])
+        self.assertIn("Balanced (global)", self.cli("enable", "--dev", answer=cmd + "\n\nyes\n"))
+        runner = next(self.root.parent.glob(".fuselier/*/checks.py"))
+        event = json.dumps(dict(cwd=str(self.root), hook_event_name="Stop"))
+        stop = [sys.executable, "-I", "-S", runner, "stop"]
+        self.assertIn("warning", self.call(*stop, answer=event))
+        self.git("commit", "-qm", "balanced", ok=False)
+        self.cli("level", answer="2\nyes\n")
+        self.cli("global", answer="3\nyes\n")
+        self.assertIn("Balanced (project override)", self.cli("status"))
+        self.cli("level", answer="4\nyes\n")
+        self.assertEqual(json.loads(self.call(*stop, answer=event))["decision"], "block")
+        self.git("commit", "-qm", "strict", ok=False)
+        self.env["FUSELIER_SESSION"] = "session-test"
+        (runner.parent.parent / "session-test").mkdir()
+        self.assertIn("Guided (session)", self.cli("session", "guided"))
+        self.assertIn("Invalid", self.cli("session", "reset;exit"))
+        self.assertIn("Guided (session)", self.cli("session", "status"))
+        self.assertEqual(json.loads(self.call(*stop, answer=event)), {})
+        self.cli("check", ok=False)
+        self.git("commit", "-qm", "guided")
+        self.assertIn("Strict (global)", self.cli("session", "reset"))
+        (self.root / "bad.py").rename(self.root.parent / "removed.py")
+        self.assertIn("failed (2)", self.cli("work", ok=False))
+
+    def test_learned_syntax(self):
+        cmd = json.dumps([".", "src/search.py", sys.executable, "-m", "py_compile", "src/search.py"])
+        self.cli("manual", "--dev", "--learn-python", answer=cmd + "\n\nyes\n")
+        sibling = self.stage("src/filter.py", "if :")
+        self.assertIn("built-in only", self.cli("check"))
+        source = self.root / "src/search.py"
+        source.write_text("def find(:")
+        for _ in range(2):
+            self.assertIn("Python syntax", self.cli("work", ok=False))
+        source.write_text("def find(): pass")
+        self.cli("work")
+        self.assertIn("1/2", self.cli("learned"))
+        self.assertIn("built-in only", self.cli("check"))
+        sibling.write_text("valid = True")
+        source.write_text("def find(): return [")
+        self.cli("work", ok=False)
+        source.write_text("def find(): return []")
+        self.assertIn("learned Python syntax", self.cli("work"))
+        sibling.write_text("return = 2")
+        self.assertIn("learned Python syntax", self.cli("work", ok=False))
+        sibling.write_text("valid = True")
+        self.assertIn("learned Python syntax", self.cli("check", ok=False))
+        self.stage("src/filter.py", "valid = True")
+        self.stage("other/file.py", "if :")
+        self.cli("check")
+        self.cli("forget")
+        self.assertIn("0 folder", self.cli("learned"))
+
+    def test_learned_duplicate_keys(self):
+        cmd = json.dumps([".", "labels/en.json", sys.executable, "-m", "json.tool", "labels/en.json"])
+        self.cli("manual", "--dev", "--learn-json", answer=cmd + "\n\nyes\n")
+        sibling = self.stage("labels/fr.json", '{"save":"A","save":"B"}')
+        self.assertIn("built-in only", self.cli("check"))
+        sibling.write_text('{"save":"A"}')
+        source = self.root / "labels/en.json"
+        for value in ("Save", "Store"):
+            source.write_text('{"menu":{"save":"A","save":"' + value + '"}}')
+            self.assertIn("duplicate JSON keys", self.cli("work", ok=False))
+            if value == "Save":
+                self.cli("work", ok=False)
+            source.write_text(json.dumps({"menu": {"save": value}}))
+            result = self.cli("work")
+            if value == "Save":
+                self.assertIn("1/2", self.cli("learned"))
+        self.assertIn("learned duplicate JSON keys", result)
+        sibling.write_text(r'{"buy":1,"\u0062uy":2}')
+        self.assertIn("learned duplicate JSON keys", self.cli("work", ok=False))
+        sibling.write_text('{"buy":1}')
+        self.assertIn("learned duplicate JSON keys", self.cli("check", ok=False))
+        self.cli("forget")
+        self.assertIn("built-in only", self.cli("check"))
+
+    @unittest.skipUnless(shutil.which("gofmt") or shutil.which("shfmt"), "needs gofmt or shfmt")
+    def test_scoped_formatter(self):
+        if shutil.which("gofmt"):
+            tool, name, text = "gofmt", "sum.go", "package sum\nfunc Sum()int{return 2}\n"
+        else:
+            tool, name, text = "shfmt", "sum.sh", "echo    2\n"
+        self.stage("verify.py", f"from pathlib import Path\nassert '2' in Path('src/{name}').read_text()")
+        cmd = json.dumps([".", "src/*", sys.executable, "verify.py"])
+        self.cli("manual", "--dev", "--format", tool, "src", answer=cmd + "\n\nyes\n")
+        (self.root / "src").mkdir()
+        source = self.root / "src" / name
+        unrelated = self.root / name
+        unrelated.write_text(text)
+        source.write_text(text.replace("2", "3"))
+        original = source.read_bytes()
+        self.assertIn("failed (1)", self.cli("work", ok=False))
+        self.assertEqual(source.read_bytes(), original)
+        source.write_text(text)
+        report = self.cli("work")
+        self.assertEqual(report.count(" -> "), 2)
+        self.assertNotEqual(source.read_text(), text)
+        self.assertEqual(unrelated.read_text(), text)
+
+
+class Installer(unittest.TestCase):
+    SHELL = ("sh", "uname", "id", "sed", "tr", "cat", "mktemp", "stty", "dd", "sha256sum", "iconv", "wc", "find", "cmp",
+             "dirname", "tail", "head", "grep", "rm", "mkdir", "readlink")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="fuselier installer ")
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name) / "home"
+        self.home.mkdir()
+        self.source = Path(tmp.name) / "fuselier"
+        self.bin = Path(tmp.name) / "bin"
+        self.bin.mkdir()
+        repo = Path(__file__).resolve().parent
+        for name in ("install.sh", "install.ps1", "tools.py", "checks.py", "AGENTS.md",
+                     ".agents/skills/fuselier-correct/SKILL.md", ".agents/skills/fuselier-verify/SKILL.md"):
+            (self.source / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(repo / name, self.source / name)
+        prefixes = ("GIT_", "CLAUDE_", "CODEX_", "PI_", "OPENCODE_", "XDG_", "NO_COLOR", "COLORTERM", "WT_SESSION")
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(prefixes)}
+        self.env.update(HOME=str(self.home), USERPROFILE=str(self.home), LANG="C.UTF-8", TERM="xterm-256color",
+                        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        self.env["PATH"] = os.pathsep.join(folder for folder in self.env["PATH"].split(os.pathsep) if not any(
+            shutil.which(name, path=folder) for name in ("claude", "codex")))
+
+    def installer(self, *args):
+        if os.name == "nt":
+            return ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(self.source / "install.ps1"),
+                    *args]
+        return ["sh", str(self.source / "install.sh"), *args]
+
+    def run_installer(self, answers, *args, cwd=None):
+        result = subprocess.run(self.installer(*args), input=answers, env=self.env, capture_output=True, text=True,
+                                encoding="utf-8", cwd=cwd or self.home)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("\033", result.stdout)
+        return result.stdout
+
+    def project(self, hook=None, name="my project", files=True):
+        project = self.home.parent / name
+        subprocess.run(["git", "init", "-q", str(project)], check=True, env=self.env)
+        for args in (["config", "user.name", "Test"], ["config", "user.email", "test@example.invalid"]):
+            subprocess.run(["git", *args], cwd=project, check=True, env=self.env)
+        if files:
+            self.stage(project, "notes.txt", "notes\n")
+        if hook:
+            (project / ".git/hooks/pre-commit").write_text(hook, newline="\n")
+            os.chmod(project / ".git/hooks/pre-commit", 0o755)
+        return project
+
+    def stage(self, project, name, text):
+        (project / name).parent.mkdir(parents=True, exist_ok=True)
+        (project / name).write_text(text, newline="\n", encoding="utf-8")
+        subprocess.run(["git", "add", name], cwd=project, check=True, env=self.env)
+
+    def stub(self, name, script, folder=None):
+        folder = folder or self.bin
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / (name + ".cmd" if os.name == "nt" else name)
+        path.write_text("@exit /b 0\r\n" if os.name == "nt" else "#!/bin/sh\n" + script, newline="")
+        path.chmod(0o755)
+        return path
+
+    def sandbox(self, *folders, tools=()):
+        if os.name == "nt":
+            return os.pathsep.join([*map(str, folders), str(Path(shutil.which("git")).parent)])
+        for name in ("git", *tools):
+            if (found := shutil.which(name)) and not (self.bin / name).exists():
+                (self.bin / name).symlink_to(found)
+        return os.pathsep.join([*map(str, folders), str(self.bin)])
+
+    @staticmethod
+    def digest(plan):
+        return plan.rsplit("digest\t", 1)[1].strip()
+
+    def tools(self, *args, ok=True):
+        result = subprocess.run([sys.executable, "-I", "-S", "-B", str(self.source / "tools.py"), *args], env=self.env,
+                                capture_output=True, text=True, encoding="utf-8", cwd=self.home)
+        self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+        return result.stdout + result.stderr
+
+    def test_plain_when_piped(self):
+        output = self.run_installer("\n1\n\n\n\n")
+        for line in ("How should fuselier work with you?", "Review and confirm", "Continue? [Y/n] ", "Setup finished",
+                     "No project was set up. To set one up, run this inside it:", "Then try: "):
+            self.assertIn(line, output)
+        rerun = (f"& '{self.source / 'install.ps1'}'" if os.name == "nt" else f"sh '{self.source / 'install.sh'}'")
+        self.assertIn(f"\n  {rerun}\n", output)
+        self.assertTrue((self.home / ".claude" / "CLAUDE.md").is_file())
+        self.assertFalse((self.home / ".fuselier").exists())
+
+    def snapshot(self, *folders):
+        return {path: path.read_bytes() if path.is_file() else None for folder in folders for path in folder.rglob("*")
+                if not path.is_relative_to(self.home / "AppData")}
+
+    def test_cancel_writes_nothing(self):
+        project = self.project(hook="#!/bin/sh\ntrue\n")
+        self.stage(project, "Makefile", "test:\n\ttrue\n")
+        self.stub("make", "exit 0\n")
+        self.env["PATH"] = str(self.bin) + os.pathsep + self.env["PATH"]
+        (self.home / ".claude").mkdir()
+        (self.home / ".claude" / "settings.json").write_text('{"hooks": {}}\n')
+        before = self.snapshot(project, self.home)
+        for seeded in (project / ".git/hooks/pre-commit", project / "Makefile", self.home / ".claude" / "settings.json"):
+            self.assertIn(seeded, before)
+        output = self.run_installer("3\n1\nn\n", cwd=project)
+        self.assertIn("Cancelled. Nothing changed.", output)
+        self.assertIn("Continue? [Y/n]", output)
+        self.assertEqual(self.snapshot(project, self.home), before)
+
+    def test_customize_keeps_old_menu(self):
+        output = self.run_installer("1\n\nyes\n\n", "--customize")
+        for line in ("Guidance and skills only.", "Type yes to apply: ", "Selected profiles verified on disk.",
+                     "Optional setup skipped."):
+            self.assertIn(line, output)
+
+    def test_project_inside_is_used_and_kept_hook_is_explained(self):
+        project = self.project(hook="#!/bin/sh\ntrue\n")
+        output = self.run_installer("\n\n\n", cwd=project)
+        self.assertNotIn("Project folder: ", output)
+        self.assertIn("Existing Git hook kept.", output)
+        self.assertIn("Your own pre-commit hook was kept.", output)
+        self.assertIn("No checks were detected. To add one, run:", output)
+        launcher = (project / ".git/fuselier-pre-commit").as_posix()
+        line = f"'{launcher}' || exit 1"
+        self.assertIn(f"\n  {line}\n", output)
+        with (project / ".git/hooks/pre-commit").open("a", newline="\n") as hook:
+            hook.write(line + "\n")
+        commit = subprocess.run(["git", "commit", "-qm", "first"], cwd=project, env=self.env, capture_output=True,
+                                text=True)
+        self.assertEqual(commit.returncode, 0, commit.stdout + commit.stderr)
+        self.assertIn("fuselier: staged Git check passed.", commit.stdout + commit.stderr)
+
+    @unittest.skipUnless(shutil.which("make"), "needs make")
+    def test_trust_line_names_detected_checks(self):
+        project = self.project()
+        (project / "Makefile").write_text("test:\n\ttrue\n", newline="\n")
+        subprocess.run(["git", "add", "Makefile"], cwd=project, check=True, env=self.env)
+        plan = self.tools("plan", "Balanced", str(project), "-")
+        self.assertIn("row\tChecks\tmake -f Makefile test in ./", plan)
+        self.assertIn("trust\tfuselier will run this project's checks automatically with your permissions", plan)
+        self.assertNotIn("trust\t", self.tools("plan", "Guided", str(project), "-"))
+
+    def test_default_plan_matches_level(self):
+        project = self.project()
+        guided = self.tools("plan", "Guided", str(project), "claude")
+        self.assertIn("row\tWrites\t.git/fuselier-pre-commit (on-demand launcher)", guided)
+        self.assertNotIn("trust\t", guided)
+        self.assertNotIn("completion hook", guided)
+        digest = guided.rsplit("digest\t", 1)[1].strip()
+        self.assertIn("the project changed after the summary. Nothing written.",
+                      self.tools("apply", "Balanced", str(project), "claude", digest, ok=False))
+        self.assertFalse((self.home / ".fuselier").exists())
+        self.tools("apply", "Guided", str(project), "claude", digest)
+        self.assertTrue((project / ".git/fuselier-pre-commit").is_file())
+        self.assertFalse((project / ".git/hooks/pre-commit").exists())
+        self.assertFalse((self.home / ".claude" / "settings.json").exists())
+        self.assertEqual((self.home / ".fuselier" / "level").read_text(), "Guided")
+        balanced = self.tools("plan", "Balanced", str(project), "claude")
+        self.assertIn("trust\tChecks you add to this project later will run automatically with your permissions, in this "
+                      "clone and all its linked worktrees. Continue only for a project you trust.", balanced)
+        self.assertIn("Updates the existing approval for this clone.", balanced)
+        self.assertIn("fuselier-pre-commit. Remove any calls to it from your own hooks.", balanced)
+        result = self.tools("apply", "Balanced", str(project), "claude", balanced.rsplit("digest\t", 1)[1].strip())
+        self.assertIn("done\tProject", result)
+        self.assertTrue((project / ".git/hooks/pre-commit").is_file())
+        self.assertFalse((project / ".git/fuselier-pre-commit").exists())
+        self.assertIn("Stop", json.loads((self.home / ".claude" / "settings.json").read_text())["hooks"])
+
+    def during_install(self, project, code, clients="-", level="Balanced"):
+        driver = ("import subprocess, sys\n"
+                  f"sys.path.insert(0, {str(self.source)!r})\n"
+                  "import tools\n"
+                  "real = tools.scan\n"
+                  "tools.scan = lambda *a, **k: [*real(*a, **k), ('Required by test', None, [['fake']], 'fake', None)]\n"
+                  "def install(action, quiet=False):\n"
+                  + "".join(f"    {line}\n" for line in code.splitlines()) +
+                  "tools.install = install\n"
+                  "clients = [name for name in sys.argv[3].split(',') if name != '-']\n"
+                  "if sys.argv[1] == 'plan':\n"
+                  f"    tools.show_plan({level!r}, sys.argv[2], clients)\n"
+                  "else:\n"
+                  f"    tools.apply_plan({level!r}, sys.argv[2], clients, sys.argv[4])\n")
+
+        def run(*args):
+            return subprocess.run([sys.executable, "-I", "-S", "-B", "-c", driver, *args], env=self.env, cwd=self.home,
+                                  capture_output=True, text=True, encoding="utf-8")
+
+        plan = run("plan", str(project), clients)
+        self.assertEqual(plan.returncode, 0, plan.stderr)
+        return run("apply", str(project), clients, self.digest(plan.stdout))
+
+    def test_change_during_install_is_not_approved(self):
+        self.stub("make", "exit 0\n")
+        self.env["PATH"] = str(self.bin) + os.pathsep + self.env["PATH"]
+        for name, makefile in (("target", "lint:\n\ttrue\n"), ("recipe", "test:\n\tfalse\n")):
+            with self.subTest(name):
+                project = self.project(name=name)
+                self.stage(project, "Makefile", "test:\n\ttrue\n")
+                result = self.during_install(project, f"open('Makefile', 'w', newline='\\n').write({makefile!r})\n"
+                                                      "subprocess.run(['git', 'add', 'Makefile'], check=True)", "claude")
+                self.assertEqual(list(self.home.glob(".fuselier/*/approved.json")), [])
+                self.assertFalse((project / ".git/hooks/pre-commit").exists())
+                self.assertFalse((self.home / ".claude" / "settings.json").exists())
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("the project changed during setup", result.stderr)
+
+    def test_approval_written_during_install_is_kept(self):
+        project = self.project()
+        self.stage(project, "src/foo.py", "x = 1\n")
+        checks = str(self.source / "checks.py")
+        result = self.during_install(project, f"subprocess.run([sys.executable, '-I', '-S', {checks!r}, 'enable', '--dev', "
+                                              f"'--fix-python', 'src/foo.py'], input='\\nyes\\n', text=True, check=True, "
+                                              f"cwd={str(project)!r}, capture_output=True)")
+        approval = next(self.home.glob(".fuselier/*/approved.json"))
+        self.assertEqual(json.loads(approval.read_bytes())["fix"], "src/foo.py")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("the project changed during setup", result.stderr)
+
+    def test_level_changed_during_install_is_not_approved(self):
+        project = self.project()
+        self.stub("make", "exit 0\n")
+        self.env["PATH"] = str(self.bin) + os.pathsep + self.env["PATH"]
+        self.stage(project, "Makefile", "test:\n\ttrue\n")
+        self.tools("apply", "Balanced", str(project), "-", self.digest(self.tools("plan", "Balanced", str(project), "-")))
+        approval = next(self.home.glob(".fuselier/*/approved.json"))
+        before = approval.read_bytes()
+        self.stage(project, "Makefile", "test:\n\ttrue\nlint:\n\ttrue\n")
+        result = self.during_install(project, f"open({str(approval.with_name('level'))!r}, 'w').write('Balanced')",
+                                     level="Guided")
+        self.assertEqual(approval.read_bytes(), before)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("the project level changed during setup, from Guided to Balanced.", result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "needs an executable formatter stub")
+    def test_formatter_changed_during_install_is_not_approved(self):
+        project = self.project()
+        self.stage(project, "src/run.sh", "echo hi\n")
+        shfmt = self.stub("shfmt", "exit 0\n")
+        self.env["PATH"] = str(self.bin) + os.pathsep + self.env["PATH"]
+        subprocess.run([sys.executable, "-I", "-S", str(self.source / "checks.py"), "manual", "--dev", "--format", "shfmt",
+                        "src"], input="\nyes\n", cwd=project, env=self.env, check=True, capture_output=True, text=True)
+        approval = next(self.home.glob(".fuselier/*/approved.json"))
+        before = approval.read_bytes()
+        result = self.during_install(project, f"open({str(shfmt)!r}, 'a').write('# changed\\n')")
+        self.assertEqual(approval.read_bytes(), before)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("the project changed during setup", result.stderr)
+
+    def test_stale_plan_is_refused(self):
+        project = self.project()
+        guided = self.tools("plan", "Guided", str(project), "claude")
+        balanced = self.tools("plan", "Balanced", str(project), "claude")
+        self.tools("apply", "Balanced", str(project), "claude", self.digest(balanced))
+        hook = (project / ".git/hooks/pre-commit").read_bytes()
+        self.assertIn("the project changed after the summary. Nothing written.",
+                      self.tools("apply", "Guided", str(project), "claude", self.digest(guided), ok=False))
+        self.assertEqual((project / ".git/hooks/pre-commit").read_bytes(), hook)
+        approval = next(self.home.glob(".fuselier/*/approved.json")).read_bytes()
+        again = self.tools("plan", "Balanced", str(project), "claude")
+        self.stage(project, "more.txt", "more\n")
+        self.assertIn("the project changed after the summary.",
+                      self.tools("apply", "Balanced", str(project), "claude", self.digest(again), ok=False))
+        self.assertEqual(next(self.home.glob(".fuselier/*/approved.json")).read_bytes(), approval)
+        level = self.home / ".fuselier" / "level"
+        self.assertFalse(level.exists())
+        plan = self.tools("plan", "Balanced", "-", "-")
+        level.write_text("Guided", newline="")
+        self.assertIn("the project changed after the summary.",
+                      self.tools("apply", "Balanced", "-", "-", self.digest(plan), ok=False))
+        self.assertEqual(level.read_text(), "Guided")
+
+    def test_existing_choices_are_kept(self):
+        def approve(project, answers, *args):
+            subprocess.run([sys.executable, "-I", "-S", str(self.source / "checks.py"), "manual", "--dev", *args],
+                           input=answers, cwd=project, env=self.env, check=True, capture_output=True, text=True)
+            return next(self.home.glob(".fuselier/*/approved.json")).parent
+
+        learner = self.project(name="learner")
+        approve(learner, "\nyes\n", "--learn-python")
+        plan = self.tools("plan", "Balanced", str(learner), "-")
+        self.tools("apply", "Balanced", str(learner), "-", self.digest(plan))
+        state = next(self.home.glob(".fuselier/*/approved.json")).parent
+        self.assertEqual(json.loads((state / "approved.json").read_bytes())["learn"], [".py"])
+        self.assertIn("note\tUpdates the existing approval for this clone and keeps its repairs and learning.", plan)
+        shutil.rmtree(state)
+        (learner / ".git/hooks/pre-commit").unlink()
+
+        own = self.project(name="own checks")
+        state = approve(own, '[".", "*.txt", "git", "--version"]\n\nyes\n', "--learn-python")
+        (state / "learning.json").write_text('{"fuselier": "regressions-v2", "folders": {}}')
+        approval = (state / "approved.json").read_bytes()
+        plan = self.tools("plan", "Balanced", str(own), "-")
+        result = self.tools("apply", "Balanced", str(own), "-", self.digest(plan))
+        self.assertEqual((state / "approved.json").read_bytes(), approval)
+        self.assertTrue((state / "learning.json").is_file())
+        self.assertFalse((own / ".git/hooks/pre-commit").exists())
+        self.assertIn("todo\tkept", result)
+        self.assertIn("note\tKeeps the existing approval for this project. Replacing it would drop its learning history, "
+                      "the check git --version. To change it, rerun the installer and choose Customize.", plan)
+        self.assertNotIn("row\tWrites", plan)
+
+    def test_summary_lists_every_check(self):
+        project = self.project()
+        self.stub("make", "exit 0\n")
+        self.env["PATH"] = str(self.bin) + os.pathsep + self.env["PATH"]
+        self.stub("node", "exit 0\n")
+        self.stub("npm", "exit 0\n")
+        self.stage(project, "Makefile", "docs-lint:\n\ttrue\n")
+        self.stage(project, "web/package.json", '{"scripts": {"test": "vitest"}}')
+        self.stage(project, "web/package-lock.json", "{}")
+        for n in range(7):
+            self.stage(project, f"part{n}/Makefile", "test:\n\ttrue\n")
+        plan = self.tools("plan", "Balanced", str(project), "-")
+        self.assertIn("row\tInstall\tvitest (private, for fuselier only)\n", plan)
+        self.assertIn("row\tChecks\tnpm run test in web/\n", plan)
+        self.assertIn("row\tChecks\tmake -f Makefile docs-lint in ./\n", plan)
+        for n in range(7):
+            self.assertIn(f"row\tChecks\tmake -f Makefile test in part{n}/\n", plan)
+        self.assertNotIn("more", plan)
+
+    @unittest.skipIf(os.name == "nt", "needs a POSIX pseudo-terminal")
+    def test_long_summary_pages_before_confirm(self):
+        project = self.project()
+        for name in ("make", "node", "npm"):
+            self.stub(name, "exit 0\n")
+        self.stage(project, "web/package.json", '{"scripts": {"test": "vitest"}}')
+        self.stage(project, "web/package-lock.json", "{}")
+        for n in range(14):
+            self.stage(project, f"part{n}/Makefile", "test:\n\ttrue\n")
+        output, exit_code, _ = self.terminal(["sh", str(self.source / "install.sh")],
+                                             [(b"\0338", b"\r"), (b"\0338", b"\r"), (b"\0338", bytes(project) + b"\r"),
+                                              (b"q cancels \033[0m", b"\r"), (b"\0338", b"n\r")],
+                                             rows=24, cols=80, COLORTERM="truecolor", PATH=f"{self.bin}:/usr/bin:/bin")
+        self.assertEqual(exit_code, 0, output)
+        self.assertLess(output.index("Enter shows more, q cancels"), output.index("Continue? [Y/n]"))
+        self.env["PATH"] = f"{self.bin}{os.pathsep}{self.env['PATH']}"
+        rows = [line.split("\t")[2] for line in self.tools("plan", "Balanced", str(project), "-").splitlines()
+                if line.startswith("row\t") and not line.startswith("row\tWrites\t")]
+        self.assertGreater(len(rows), 10)
+        self.assertIn("vitest (private, for fuselier only)", rows)
+        for row in rows:
+            self.assertLess(output.find(row), output.index("Continue? [Y/n]"), row)
+            self.assertNotEqual(output.find(row), -1, row)
+        self.assertIn("Cancelled. Nothing changed.", output)
+        self.assertFalse((self.home / ".fuselier").exists())
+
+    @unittest.skipUnless(sys.platform == "linux" and os.geteuid(), "needs Linux without root")
+    def test_python_install_keeps_manager_path_whole(self):
+        manager = self.home.parent / "apt dir"
+        self.stub("apt-get", "exit 0\n", manager)
+        self.stub("sudo", 'for a; do printf "%s\\n" "$a"; done > "$LOG"\nexit 1\n')
+        log = self.home.parent / "log"
+        self.env.update(LOG=str(log), PATH=self.sandbox(manager, tools=self.SHELL))
+        output = self.run_installer("3\n\n\n\n")
+        self.assertIn("sudo apt-get install --no-remove python3 python3-venv", output)
+        argv = [str(manager / "apt-get"), "install", "--no-remove", "python3", "python3-venv"]
+        self.assertEqual(log.read_text().splitlines(), argv)
+        log.unlink()
+        project = self.project()
+        result = subprocess.run(self.installer("--tools", str(project)), input="yes\n", env=self.env, capture_output=True,
+                                text=True, encoding="utf-8", cwd=self.home)
+        self.assertIn("Python installation failed.", result.stdout + result.stderr)
+        self.assertEqual(log.read_text().splitlines(), argv)
+
+    def test_global_level_change_is_explained(self):
+        level = self.home / ".fuselier" / "level"
+        level.parent.mkdir()
+        level.write_text("Guided", newline="")
+        self.assertIn("note\tBalanced applies to every project that follows the global level. Their existing hooks become "
+                      "active again.", self.tools("plan", "Balanced", "-", "-"))
+        level.write_text("Strict", newline="")
+        self.assertIn("note\tGuided applies to every project that follows the global level. Their existing hooks stop "
+                      "checking automatically.", self.tools("plan", "Guided", "-", "-"))
+        output = self.run_installer("1\n\n\nn\n")
+        self.assertIn("Guided applies to every project that follows the global level. Their existing hooks stop "
+                      "checking automatically.", " ".join(output.split()))
+        self.assertLess(output.index("Their existing hooks"), output.index("Continue? [Y/n]"))
+        self.assertEqual(level.read_text(), "Strict")
+
+    def test_guidance_files_are_checked_before_summary(self):
+        skill = self.home / ".claude" / "skills" / "fuselier-verify" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("mine\n", newline="")
+        output = self.run_installer("\n1\n\n\n")
+        self.assertIn("Claude Code guidance was skipped: its files changed outside fuselier.", output)
+        self.assertEqual(skill.read_text(), "mine\n")
+        self.assertFalse((self.home / ".claude" / "CLAUDE.md").exists())
+        skill.unlink()
+        self.assertRegex(self.run_installer("\n1\n\n\n"), r"\.claude[\\/] +CLAUDE\.md\n")
+        receipt = skill.with_name("SKILL.md.fuselier")
+        moved = skill.read_bytes(), receipt.read_bytes()
+        skill.unlink()
+        receipt.unlink()
+        output = self.run_installer("\n1\n\nn\n")
+        self.assertNotIn("Claude Code is up to date", output)
+        self.assertRegex(output, r"\.claude[\\/] +CLAUDE\.md \(update to v")
+        self.assertRegex(output, r"skills[\\/] +fuselier-correct, fuselier-verify\n")
+        self.assertIn("a .fuselier receipt beside each guidance and skill file", output)
+        self.run_installer("\n1\n\n\n")
+        self.assertEqual((skill.read_bytes(), receipt.read_bytes()), moved)
+
+    def converse(self, steps, cwd):
+        process = subprocess.Popen(self.installer(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, env=self.env, cwd=cwd)
+        output = b""
+        for marker, action, answer in steps:
+            while marker not in output:
+                chunk = os.read(process.stdout.fileno(), 65536)
+                self.assertTrue(chunk, output.decode("utf-8", "replace"))
+                output += chunk
+            if action:
+                action()
+            process.stdin.write(answer)
+            process.stdin.flush()
+        process.stdin.close()
+        output += process.stdout.read()
+        process.stdout.close()
+        return process.wait(timeout=120), output.decode("utf-8", "replace")
+
+    def test_plan_is_checked_before_guidance_is_written(self):
+        project = self.project()
+        code, output = self.converse([(b"(Enter keeps Balanced): ", None, b"\n"), (b"(Enter for none): ", None, b"1\n"),
+                                      (b"Continue? [Y/n] ", lambda: self.stage(project, "more.txt", "more\n"), b"\n")],
+                                     project)
+        self.assertFalse((self.home / ".claude").exists())
+        self.assertFalse((self.home / ".fuselier").exists())
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("The project changed after the summary. Nothing written.", output)
+
+    def test_printed_project_command_is_safe_to_paste(self):
+        project = self.project(name="Team\u2019s files", files=False)
+        installer = self.installer()
+        if os.name == "nt":
+            installer[-2:] = ["-Command", "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+                              f"& '{self.source / 'install.ps1'}'"]
+        lines = subprocess.run(installer, input="\n\n\n", env=self.env, capture_output=True, text=True,
+                               encoding="utf-8", cwd=project).stdout.splitlines()
+        command = lines[next(i for i, line in enumerate(lines) if "Fix it, then run:" in line) + 1].strip()
+        project = project.rename(project.with_name("Team\u2019s [1] files"))
+        command = command.replace("s files'", "s [1] files'")
+
+        def paste():
+            shell = (["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command]
+                     if os.name == "nt" else ["sh", "-c", command])
+            return subprocess.run(shell, env=self.env, cwd=self.home, stdin=subprocess.DEVNULL, capture_output=True,
+                                  text=True, encoding="utf-8", errors="replace")
+
+        self.assertIn("How should fuselier work with you?", paste().stdout)
+        shutil.rmtree(project)
+        self.assertNotIn("How should fuselier work with you?", paste().stdout)
+        if os.name == "nt":
+            joined = subprocess.run([sys.executable, "-I", "-S", "-X", "utf8", "-c", f"import sys; sys.path.insert(0, {str(self.source)!r}); "
+                                     "import tools; print(tools.shell_join(['C:/x/a.exe', 'Team\u2019s [1]', 'it\u2018s']))"],
+                                    capture_output=True, encoding="utf-8", env=self.env)
+            check = ("$e = $null; $t = [System.Management.Automation.PSParser]::Tokenize($env:FZ_CMD, [ref]$e); "
+                     "$want = 'C:/x/a.exe', \"Team$([char]0x2019)s [1]\", \"it$([char]0x2018)s\"; "
+                     "$got = @($t | Where-Object { $_.Type -in 'Command', 'String', 'CommandArgument' } | ForEach-Object Content); "
+                     "if (!$e.Count -and ($got -join '|') -ceq ($want -join '|')) { 'ok' } else { 'bad' }")
+            result = subprocess.run(["powershell.exe", "-NoProfile", "-Command", check], capture_output=True, text=True,
+                                    env=dict(self.env, FZ_CMD=joined.stdout.strip()))
+            self.assertEqual(result.stdout.strip(), "ok", joined.stdout + result.stderr)
+
+    def test_missing_requirement_blocks_project_setup(self):
+        project = self.project()
+        self.stage(project, "package.json", '{"scripts": {"test": "vitest"}}')
+        self.stage(project, "pnpm-lock.yaml", "lockfileVersion: '9.0'\n")
+        self.env["PATH"] = self.sandbox()
+        plan = self.tools("plan", "Balanced", str(project), "claude")
+        result = self.tools("apply", "Balanced", str(project), "claude", self.digest(plan))
+        self.assertEqual(list(self.home.glob(".fuselier/*/approved.json")), [])
+        self.assertFalse((project / ".git/hooks/pre-commit").exists())
+        self.assertFalse((self.home / ".claude" / "settings.json").exists())
+        self.assertIn("todo\tmissing\tnode, pnpm, vitest", result)
+        self.assertIn("row\tMissing\tnode, pnpm, vitest (needed by this project's checks)", plan)
+        self.assertNotIn("row\tWrites", plan)
+
+    @unittest.skipUnless(sys.platform == "linux" and os.geteuid(), "needs Linux without root")
+    def test_system_install_uses_sudo_and_blocks_on_failure(self):
+        project = self.project()
+        self.stage(project, "go.mod", "module example\n")
+        log = self.home.parent / "log"
+        self.stub("apt-get", 'echo direct > "$LOG"\n')
+        self.stub("sudo", 'for a; do printf "%s\\n" "$a"; done > "$LOG"\nexit 1\n')
+        self.env.update(LOG=str(log), PATH=self.sandbox())
+        plan = self.tools("plan", "Balanced", str(project), "claude")
+        result = self.tools("apply", "Balanced", str(project), "claude", self.digest(plan))
+        self.assertFalse((self.home / ".claude" / "settings.json").exists())
+        self.assertFalse((project / ".git/hooks/pre-commit").exists())
+        apt = str(self.bin / "apt-get")
+        self.assertEqual(log.read_text().splitlines(), [apt, "install", "--no-remove", "-y", "golang-go"])
+        self.assertIn("row\tInstall\tgolang-go (system, with apt-get and sudo)", plan)
+        self.assertIn("note\tThe package manager may ask for an administrator password.", plan)
+        self.assertIn(f"todo\ttool\tgo\t{shlex.join([str(self.bin / 'sudo'), apt, 'install', '--no-remove', '-y', 'golang-go'])}\n",
+                      result)
+        self.assertIn("todo\tblocked\tgo", result)
+        self.assertEqual(list(self.home.glob(".fuselier/*/approved.json")), [])
+
+    def test_skipped_completion_hook_is_not_reported_done(self):
+        project = self.project()
+        codex = self.home / "codex"
+        codex.mkdir()
+        (codex / "hooks.json").write_text('{"hooks": {}, "hooks": {}}')
+        self.env["CODEX_HOME"] = str(codex)
+        plan = self.tools("plan", "Balanced", str(project), "codex")
+        result = self.tools("apply", "Balanced", str(project), "codex", self.digest(plan))
+        self.assertNotIn("Completion hook for", result)
+        self.assertIn("todo\tclient\tCodex CLI\tduplicate settings keys. Review manually.", result)
+
+    def test_bundled_copy_inside_other_repo_asks_for_project(self):
+        outer = self.home.parent / "outer"
+        subprocess.run(["git", "init", "-q", str(outer)], check=True, env=self.env)
+        self.stage(outer, "notes.txt", "notes\n")
+        shutil.copytree(self.source, outer / "fuselier")
+        self.source = outer / "fuselier"
+        output = self.run_installer("\n\n\nn\n", cwd=self.source)
+        self.assertIn("Project folder: ", output)
+        self.assertNotIn("Project   ", output)
+        self.assertIn("Review and confirm", output)
+
+    def test_global_level_error_stops(self):
+        project = self.project()
+        level = self.home / ".fuselier" / "level"
+        level.parent.mkdir()
+        level.write_text("Balanced\n", newline="")
+        try:
+            result = subprocess.run(self.installer(), input="3\n\n\n\n", env=self.env, capture_output=True, text=True,
+                                    encoding="utf-8", cwd=project, timeout=60)
+        except subprocess.TimeoutExpired:
+            self.fail("installer kept retrying the global level error")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unrecognized preference", result.stdout + result.stderr)
+        self.assertEqual(level.read_text(), "Balanced\n")
+
+    def test_summary_names_every_written_file(self):
+        project = self.project()
+        for name in ("make", "claude", "codex"):
+            self.stub(name, "exit 0\n")
+        self.env["PATH"] = str(self.bin) + os.pathsep + self.env["PATH"]
+        self.stage(project, "Makefile", "test:\n\ttrue\n")
+        before = self.snapshot(project, self.home)
+        output = self.run_installer("\n\n", cwd=project)
+        summary = output[output.index("Review and confirm"):output.index("Continue? [Y/n]")].splitlines()
+        rows = [line for line in summary if line.startswith(("Writes ", "          "))]
+        written = [path for path, data in self.snapshot(project, self.home).items()
+                   if data is not None and before.get(path) != data]
+        self.assertGreater(len(written), 15)
+        state = next(self.home.glob(".fuselier/*/approved.json")).parent
+        sep = os.sep
+
+        def folder(path):
+            if path.is_relative_to(project):
+                return path.relative_to(project).as_posix() + "/"
+            return str(path).replace(str(self.home), "~", 1) + sep
+
+        self.assertEqual({re.sub(r"-[0-9a-f]{64}\.hook$", "-.hook", path.name) for path in written if path.parent == state},
+                         {"checks.py", "approved.json", "fuselier.ts", "claude-.hook", "codex-.hook"})
+        self.assertRegex("\n".join(rows), r"\.claude[\\/] +CLAUDE\.md, settings\.json \(completion hook\)\n")
+        self.assertRegex("\n".join(rows), r"\.codex[\\/] +AGENTS\.md, hooks\.json \(completion hook\)\n")
+        for path in written:
+            with self.subTest(path=path):
+                if path.name.endswith(".fuselier"):
+                    parts = ("receipts: .fuselier per guidance and skill",)
+                elif path.name.endswith(".hook"):
+                    parts = ("receipts: ", ", .hook per hook")
+                elif path.parent == state:
+                    parts = (folder(state.parent), state.name[:12])
+                elif path.name == "SKILL.md":
+                    parts = (folder(path.parent.parent), path.parent.name)
+                else:
+                    parts = (folder(path.parent), path.name)
+                self.assertTrue(any(all(part in row for part in parts) for row in rows), "\n".join(rows))
+
+    @staticmethod
+    def unwrapped(output):
+        return re.sub(r"\s+", " ", re.sub(r"([\\/])\n +", r"\1", output))
+
+    def test_qcode_upgrade_names_the_files_it_removes(self):
+        root = self.home / ".claude"
+        owners = ":1-" + hashlib.sha256(str(root).encode()).hexdigest() + ":"
+        legacy = {root / "CLAUDE.md": "<!-- qcode:start -->\nold rules\n<!-- qcode:end -->\n",
+                  root / "skills" / "qcode-correct" / "SKILL.md": "old correct\n",
+                  root / "skills" / "qcode-verify" / "SKILL.md": "old verify\n"}
+        for path, text in legacy.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, newline="", encoding="utf-8")
+            signature = hashlib.sha256(f"{path} new {owners} 2 {text}".encode()).hexdigest()
+            path.with_name(path.name + ".qcode").write_text(f"qcode-v1 new {owners} 2 {signature}\n", newline="")
+        output = self.run_installer("\n1\n\nn\n")
+        sep = os.sep
+        skills = f"~{sep}.claude{sep}skills{sep}"
+        self.assertIn(f"Removes the old QCode skills and receipts for Claude Code: ~{sep}.claude{sep}CLAUDE.md.qcode, "
+                      f"{skills}qcode-correct{sep}SKILL.md and SKILL.md.qcode, "
+                      f"{skills}qcode-verify{sep}SKILL.md and SKILL.md.qcode.", self.unwrapped(output))
+        self.assertTrue(all(path.is_file() for path in legacy))
+        self.run_installer("\n1\n\n\n")
+        gone = [*legacy][1:] + [path.with_name(path.name + ".qcode") for path in legacy]
+        self.assertEqual([path for path in gone if path.exists()], [])
+        self.assertIn("<!-- fuselier:start -->", (root / "CLAUDE.md").read_text(encoding="utf-8"))
+
+    def test_control_characters_in_profile_paths_are_refused(self):
+        self.env["CLAUDE_CONFIG_DIR"] = str(self.home / "team\tfiles")
+        before = self.snapshot(self.home)
+        result = subprocess.run(self.installer(), input="\n1\n\n\n", env=self.env, capture_output=True, text=True,
+                                encoding="utf-8", cwd=self.home)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("control characters", result.stdout + result.stderr)
+        self.assertEqual(self.snapshot(self.home), before)
+
+    def test_long_hook_folder_is_shown_in_full(self):
+        project = self.project()
+        for name in ("make", "claude"):
+            self.stub(name, "exit 0\n")
+        self.env["PATH"] = str(self.bin) + os.pathsep + self.env["PATH"]
+        self.stage(project, "Makefile", "test:\n\ttrue\n")
+        root = self.home / "shared" / "agent-profiles" / "claude-code-configuration-for-the-whole-engineering-team"
+        self.env["CLAUDE_CONFIG_DIR"] = str(root)
+        output = self.run_installer("\n\n\nn\n", cwd=project)
+        summary = output[output.index("Review and confirm"):output.index("Continue? [Y/n]")]
+        folder = str(root).replace(str(self.home), "~", 1) + os.sep
+        self.assertGreater(len(folder), 70)
+        self.assertIn(f"{folder} CLAUDE.md, settings.json (completion hook)", self.unwrapped(summary))
+        rows = "\n".join(line for line in summary.splitlines() if line.startswith(("Writes ", "          ")))
+        self.assertNotIn("..." + os.sep, rows)
+
+    @unittest.skipIf(os.name == "nt", "needs a POSIX pseudo-terminal")
+    def test_common_summary_fits_one_screen(self):
+        project = self.project()
+        for name in ("make", "claude", "codex"):
+            self.stub(name, "exit 0\n")
+        self.stage(project, "Makefile", "test:\n\ttrue\n")
+        output, exit_code, _ = self.terminal(["sh", "-c", f"cd {shlex.quote(str(project))} && exec sh "
+                                              f"{shlex.quote(str(self.source / 'install.sh'))}"],
+                                             [(b"\0338", b"\r"), (b"\033[1A\033[21G", b"n\r")],
+                                             rows=24, cols=80, COLORTERM="truecolor", PATH=f"{self.bin}:/usr/bin:/bin")
+        self.assertEqual(exit_code, 0, output)
+        self.assertNotIn("q cancels", output)
+        title = output.index("Review and confirm")
+        screen = output[output.rindex("\033[H", 0, title):output.index("Continue? [Y/n]")]
+        self.assertLessEqual(screen.count("\n") + 2, 24, screen)
+        for row in ("Agents    Claude Code, Codex", "Checks    make -f Makefile test in ./", "Trust     fuselier will run"):
+            self.assertIn(row, screen.replace("\033[1m", "").replace("\033[0m", ""))
+
+    def test_trust_follows_the_effective_level(self):
+        project = self.project()
+        self.stub("make", "exit 0\n")
+        self.env["PATH"] = str(self.bin) + os.pathsep + self.env["PATH"]
+        self.stage(project, "Makefile", "test:\n\ttrue\n")
+        self.tools("apply", "Balanced", str(project), "-", self.digest(self.tools("plan", "Balanced", str(project), "-")))
+        state = next(self.home.glob(".fuselier/*/approved.json")).parent
+        self.stage(project, "Makefile", "test:\n\ttrue\nlint:\n\ttrue\n")
+        guided = self.tools("plan", "Guided", str(project), "-")
+        self.assertNotIn("trust\t", guided)
+        self.assertIn("note\tChecks run only when you or your agent call them.", guided)
+        result = self.tools("apply", "Guided", str(project), "-", self.digest(guided))
+        self.assertIn("row\tChecks\t2 approved, on demand\n", result)
+        self.assertIn("done\tProject", result)
+        self.assertNotIn("on commit", result)
+        (state / "level").write_text("Balanced", newline="")
+        self.stage(project, "Makefile", "test:\n\ttrue\nlint:\n\ttrue\ndocs-lint:\n\ttrue\n")
+        kept = self.tools("plan", "Guided", str(project), "claude")
+        self.assertIn("note\tThis project keeps its own level, Balanced. Change it under Customize.", kept)
+        self.assertIn("trust\tfuselier will run this project's checks automatically with your permissions", kept)
+        self.assertNotIn("Checks run only when", kept)
+        self.assertIn("(Claude Code completion hook)", kept)
+        result = self.tools("apply", "Guided", str(project), "claude", self.digest(kept))
+        self.assertIn("row\tChecks\t3 approved, on commit and while you work\n", result)
+
+    def test_guidance_changed_at_confirm_is_not_installed(self):
+        self.run_installer("\n1\n\n\n")
+        skill = self.home / ".claude" / "skills" / "fuselier-verify" / "SKILL.md"
+        receipt = skill.with_name("SKILL.md.fuselier")
+        aside = self.home / "aside"
+        aside.mkdir()
+
+        def move():
+            skill.rename(aside / skill.name)
+            receipt.rename(aside / receipt.name)
+
+        for prompt in (b"Project folder: ", b"Continue? [Y/n] "):
+            with self.subTest(prompt=prompt):
+                steps = [(b"(Enter keeps Balanced): ", None, b"\n"), (b"(Enter for none): ", None, b"1\n"),
+                         (b"Project folder: ", None, b"\n"), (b"Continue? [Y/n] ", None, b"\n")]
+                steps = [(marker, move if marker == prompt else None, answer) for marker, _, answer in steps]
+                code, output = self.converse(steps, self.home)
+                written = [path.name for path in (skill, receipt) if path.exists()]
+                for path in (skill, receipt):
+                    path.unlink(missing_ok=True)
+                    (aside / path.name).rename(path)
+                self.assertIn("Claude Code is up to date", output)
+                self.assertNotEqual(code, 0, output)
+                self.assertIn("Agent guidance files changed after the summary. Nothing written.", output)
+                self.assertEqual(written, [])
+
+    def test_codex_override_created_at_confirm_is_left_alone(self):
+        codex = self.home / ".codex"
+        override = codex / "AGENTS.override.md"
+
+        def create():
+            codex.mkdir(exist_ok=True)
+            override.write_text("mine\n", newline="")
+
+        code, output = self.converse([(b"(Enter keeps Balanced): ", None, b"\n"), (b"(Enter for none): ", None, b"2\n"),
+                                      (b"Project folder: ", None, b"\n"), (b"Continue? [Y/n] ", create, b"\n")], self.home)
+        self.assertRegex(output, r"\.codex[\\/] +AGENTS\.md\n")
+        self.assertEqual(override.read_text(), "mine\n")
+        self.assertFalse(override.with_name("AGENTS.override.md.fuselier").exists())
+        if os.name == "nt":
+            self.assertEqual(code, 0, output)
+            self.assertTrue((codex / "AGENTS.md").is_file())
+        else:
+            self.assertNotEqual(code, 0, output)
+            self.assertIn("Agent guidance files changed after the summary. Nothing written.", output)
+            self.assertFalse((codex / "AGENTS.md").exists())
+
+    @unittest.skipIf(os.name == "nt", "needs a line break in a file name")
+    def test_control_characters_in_names_are_refused(self):
+        project = self.project()
+        self.stub("make", "exit 0\n")
+        self.env["PATH"] = str(self.bin) + os.pathsep + self.env["PATH"]
+        for name in ("part\nsecond", "tab\tbed"):
+            with self.subTest(name=name):
+                self.stage(project, f"{name}/Makefile", "test:\n\ttrue\n")
+                plan = self.tools("plan", "Balanced", str(project), "-", ok=False)
+                self.assertIn("does not accept line breaks, tabs or other control characters in names", plan)
+                self.assertIn(repr(name)[1:-1], plan)
+                self.assertNotIn("row\t", plan)
+                output = self.run_installer("\n\n\n\n", cwd=project)
+                self.assertIn("does not accept line breaks", output)
+                self.assertEqual(list(self.home.glob(".fuselier/*/approved.json")), [])
+                subprocess.run(["git", "rm", "-q", "--cached", f"{name}/Makefile"], cwd=project, check=True, env=self.env)
+
+    def test_failed_private_install_names_its_folder(self):
+        project = self.project()
+        self.stage(project, "package.json", '{"scripts": {"test": "vitest"}}')
+        self.stage(project, "package-lock.json", "{}")
+        self.stub("node", "exit 0\n")
+        if os.name == "nt":
+            (self.bin / "npm.cmd").write_text("@type nul > partial\r\n@if defined FAIL exit /b 1\r\n"
+                                              "@mkdir node_modules\\.bin\r\n"
+                                              "@(echo @exit /b 0) > node_modules\\.bin\\vitest.cmd\r\n", newline="")
+            path = self.sandbox(self.bin, Path(sys.executable).parent)
+        else:
+            self.stub("npm", 'touch partial\n[ -z "$FAIL" ] || exit 1\nmkdir -p node_modules/.bin\n'
+                             'printf "#!/bin/sh\\nexit 0\\n" > node_modules/.bin/vitest\nchmod +x node_modules/.bin/vitest\n')
+            path = self.sandbox(tools=(*self.SHELL, "python3", "mv", "touch", "chmod"))
+        self.env.update(PATH=path, FAIL="1")
+        plan = self.tools("plan", "Balanced", str(project), "claude")
+        result = self.tools("apply", "Balanced", str(project), "claude", self.digest(plan))
+        state = next(self.home.glob(".fuselier/*/checks.py"), None)
+        self.assertIsNone(state)
+        dest = next(self.home.glob(".fuselier/*/tools/**/vitest"))
+        self.assertIn(f"todo\tpartial\tvitest\t{dest}\t{dest}.failed-1\n", result)
+        self.assertFalse((self.home / ".claude" / "settings.json").exists())
+        self.assertFalse((project / ".git/hooks/pre-commit").exists())
+        again = self.tools("plan", "Balanced", str(project), "claude")
+        self.assertIn(f"row\tPartial\tvitest install that stopped halfway, at", again)
+        del self.env["FAIL"]
+        output = self.run_installer("\n1\n\n", cwd=project)
+        self.assertIn("The vitest install stopped halfway.", output)
+        command = output.splitlines()[next(i for i, line in enumerate(output.splitlines())
+                                           if "To move them aside and retry, run:" in line) + 1].strip()
+        if os.name == "nt":
+            self.assertTrue(command.startswith(f"Move-Item -LiteralPath '{dest}' -Destination '{dest}.failed-1' "), command)
+            shell = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command]
+        else:
+            self.assertTrue(command.startswith(f"mv {shlex.quote(str(dest))} {shlex.quote(str(dest) + '.failed-1')} && cd "))
+            shell = ["sh", "-c", command]
+        moved = subprocess.run(shell, input="\n\n\n", env=self.env, cwd=self.home, capture_output=True,
+                               text=True, encoding="utf-8")
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        self.assertTrue((dest.parent / (dest.name + ".failed-1") / "partial").is_file())
+        self.assertTrue(next(self.home.glob(".fuselier/*/approved.json")).is_file())
+        self.assertTrue((project / ".git/hooks/pre-commit").is_file())
+
+    def test_unused_package_manager_does_not_block_setup(self):
+        project = self.project()
+        self.stub("make", "exit 0\n")
+        self.stage(project, "Makefile", "test:\n\ttrue\n")
+        self.stage(project, "web/package.json", '{"packageManager": "pnpm@9.0.0", "scripts": {"start": "vite"}}')
+        self.env["PATH"] = self.sandbox(self.bin)
+        plan = self.tools("plan", "Balanced", str(project), "-")
+        self.assertNotIn("row\tMissing", plan)
+        self.assertIn("row\tChecks\tmake -f Makefile test in ./\n", plan)
+
+    @unittest.skipUnless(sys.platform == "linux" and os.geteuid(), "needs Linux without root")
+    def test_missing_tool_lists_suppressed_prerequisites(self):
+        project = self.project()
+        self.stage(project, "package.json", '{"scripts": {"test": "vitest"}}')
+        self.stage(project, "package-lock.json", "{}")
+        self.stub("apt-get", "exit 0\n")
+        self.stub("sudo", "exit 0\n")
+        self.env["PATH"] = self.sandbox()
+        plan = self.tools("plan", "Balanced", str(project), "-")
+        self.assertIn("row\tMissing\tnode, npm, vitest (needed by this project's checks)", plan)
+        self.assertNotIn("row\tInstall", plan)
+
+    @unittest.skipIf(os.name == "nt", "needs a POSIX pseudo-terminal")
+    def test_cancel_at_a_notes_page_stops_before_confirm(self):
+        project = self.project()
+        output, exit_code, _ = self.terminal(["sh", str(self.source / "install.sh")],
+                                             [(b"\0338", b"1"), (b"\0338", b"\r"), (b"\0338", bytes(project) + b"\r"),
+                                              (b"q cancels \033[0m", b"q\r")],
+                                             rows=18, cols=80, COLORTERM="truecolor", PATH="/usr/bin:/bin")
+        self.assertEqual(exit_code, 0, output)
+        page = output.rindex("Enter shows more, q cancels")
+        self.assertLess(output.index("Guided applies to every project"), page)
+        self.assertIn("Cancelled. Nothing changed.", output[page:])
+        self.assertNotIn("Continue? [Y/n]", output)
+        self.assertFalse((self.home / ".fuselier").exists())
+        self.assertFalse((project / ".git/fuselier-pre-commit").exists())
+
+    @unittest.skipUnless(sys.platform == "linux" and os.geteuid(), "needs Linux without root")
+    def test_python_bootstrap_keeps_earlier_results(self):
+        project = self.project()
+        for n in range(14):
+            self.stage(project, f"part{n}/Makefile", "test:\n\ttrue\n")
+        self.stub("make", "exit 0\n")
+        self.stub("apt-get", f'ln -s {shlex.quote(os.path.realpath(sys.executable))} "$(dirname "$0")/python3"\n')
+        self.stub("sudo", 'exec "$@"\n')
+        path = self.sandbox(tools=(*self.SHELL, "ln"))
+        output, exit_code, _ = self.terminal(["sh", str(self.source / "install.sh")],
+                                             [(b"\0338", b"3"), (b"\0338", b"1\r"), (b"\0338", bytes(project) + b"\r"),
+                                              (b"q cancels \033[0m", b"\r"), (b"\0338", b"\r"),
+                                              (b"q cancels \033[0m", b"q\r")],
+                                             rows=18, cols=80, COLORTERM="truecolor", PATH=path)
+        self.assertEqual(exit_code, 0, output)
+        first = output.index("Continue? [Y/n]")
+        self.assertIn("Strict applies to every project that follows the global level.", output[:first])
+        rest = output[output.rindex("q cancels"):]
+        self.assertNotIn("Cancelled. Nothing changed.", rest)
+        self.assertIn("Guidance and skills v", rest)
+        self.assertIn("Project setup was skipped.", rest)
+        self.assertTrue((self.home / ".claude" / "CLAUDE.md").is_file())
+        self.assertEqual((self.home / ".fuselier" / "level").read_text(), "Strict")
+        self.assertEqual(list(self.home.glob(".fuselier/*/approved.json")), [])
+
+    def terminal(self, command, keys, rows=32, cols=100, **env):
+        import pty
+        import struct
+        import termios
+        import fcntl
+        pid, fd = pty.fork()
+        if not pid:
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+            os.chdir(self.home)
+            os.execvpe(command[0], command, dict(self.env, **env))
+        import select
+        import time
+        deadline = time.monotonic() + 30
+
+        def read(quiet):
+            ready = select.select([fd], [], [], quiet)[0]
+            self.assertLess(time.monotonic(), deadline, output.decode("utf-8", "replace")[-300:])
+            if not ready:
+                return None
+            try:
+                return os.read(fd, 65536)
+            except OSError:
+                return b""
+
+        output = b""
+        for marker, key in keys:
+            start = len(output)
+            while True:
+                done = output[start:].endswith(marker)
+                chunk = read(0.5 if done else 5)
+                if chunk is None and done:
+                    break
+                self.assertTrue(chunk, output.decode("utf-8", "replace")[-300:])
+                output += chunk
+            os.write(fd, key)
+        while chunk := read(5):
+            output += chunk
+        attributes = termios.tcgetattr(fd)
+        ended, status = os.waitpid(pid, os.WNOHANG)
+        if not ended:
+            os.kill(pid, 9)
+            os.waitpid(pid, 0)
+            os.close(fd)
+            self.fail("still waiting for input: " + output.decode("utf-8", "replace")[-300:])
+        os.close(fd)
+        return output.decode("utf-8"), os.waitstatus_to_exitcode(status), attributes
+
+    @unittest.skipIf(os.name == "nt", "needs a POSIX pseudo-terminal")
+    def test_restores_terminal(self):
+        import termios
+        for args, key, code in (((), b"q", 0), ((), b"\x03", 1), (("--customize",), b"q", 0),
+                                (("--customize",), b"\x03", 1)):
+            with self.subTest(args=args, key=key):
+                output, exit_code, attributes = self.terminal(["sh", str(self.source / "install.sh"), *args],
+                                                              [(b"\0338", key)], COLORTERM="truecolor")
+                self.assertEqual(exit_code, code, output)
+                self.assertIn("\033[38;2;92;108;184m", output)
+                self.assertTrue(output.endswith("\033[0m\033[?25h"), output[-200:])
+                self.assertTrue(attributes[3] & termios.ECHO and attributes[3] & termios.ICANON)
+                self.assertFalse((self.home / ".claude").exists())
+
+    @unittest.skipIf(os.name == "nt", "needs a POSIX pseudo-terminal")
+    def test_level_selection_row(self):
+        output, exit_code, _ = self.terminal(["sh", str(self.source / "install.sh")],
+                                             [(b"\0338", b"\x1b[B"), (b"\0338", b"\r"), (b"\0338", b"\r"),
+                                              (b"\0338", b"\r"), (b"\0338", b"n\r")],
+                                             COLORTERM="truecolor", PATH="/usr/bin:/bin")
+        self.assertEqual(exit_code, 0, output)
+        self.assertIn("\033[48;2;58;58;66m\033[1m\u25b6 2 Balanced", output)
+        self.assertIn("\033[48;2;58;58;66m\033[1m\u25b6 3 Strict", output)
+        self.assertIn("Strict, saved in ~/.fuselier/level", output)
+        self.assertIn("Cancelled. Nothing changed.", output)
+        self.assertFalse((self.home / ".fuselier").exists())
+
+    @unittest.skipIf(os.name == "nt", "needs a POSIX pseudo-terminal")
+    def test_plain_without_color(self):
+        output, exit_code, _ = self.terminal(["sh", str(self.source / "install.sh")],
+                                             [(b"(Enter keeps Balanced): ", b"\x04")], NO_COLOR="1")
+        self.assertEqual(exit_code, 0, output)
+        self.assertNotRegex(output, "\033\\[[0-9;]*m")
+        self.assertIn("Cancelled. Nothing changed.", output)
+
+    @unittest.skipIf(os.name == "nt", "needs a POSIX pseudo-terminal")
+    def test_setup_screens_restore_terminal(self):
+        output, exit_code, _ = self.terminal([sys.executable, "-I", "-S", "-B", str(self.source / "tools.py")],
+                                             [(b"\0338", b"\x03")], COLORTERM="truecolor")
+        self.assertNotEqual(exit_code, 0)
+        self.assertIn("Optional setup", output)
+        footer = output.rindex("\0337\033[32;1H")
+        self.assertTrue(output.startswith("\0337\033[32;1H\033[2K\0338", footer), output[footer:footer + 40])
+        self.assertIn("\033[0m", output[footer:])
+
+    @unittest.skipIf(os.name == "nt", "needs a POSIX pseudo-terminal")
+    def test_launch_prompt_on_setup_screen(self):
+        project = self.home.parent / "project"
+        subprocess.run(["git", "init", "-q", str(project)], check=True, env=self.env)
+        output, exit_code, _ = self.terminal([sys.executable, "-I", "-S", "-B", str(self.source / "tools.py")],
+                                             [(b"\0338", b"4\r"), (b"\0338", bytes(project) + b"\r"),
+                                              (b"\0338", b"\r")], COLORTERM="truecolor")
+        self.assertEqual(exit_code, 0, output)
+        self.assertIn("Launch one client (Enter skips): ", output)
+        self.assertIn("Session skipped.", output)
+
+
+if __name__ == "__main__":
+    unittest.main()
