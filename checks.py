@@ -2,11 +2,13 @@
 
 import argparse
 import ast
+import codecs
 from contextlib import nullcontext
 import difflib
 import fnmatch
 import hashlib
 import json
+import locale
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -18,6 +20,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import unicodedata
 
 
 LOCKS = {"package-lock.json": "npm", "npm-shrinkwrap.json": "npm",
@@ -34,6 +37,28 @@ PY = {".py", ".pyi"}
 RULES = {".py": "Python syntax", ".json": "duplicate JSON keys"}
 FORMATTERS = {"gofmt": (".go", []), "shfmt": (".sh", ["-ln", "posix"])}
 P = PurePosixPath
+SHELL_SPECIAL = set("\"$`\\'%!^&|<>();,=#@{}[]*?~\u2018\u2019\u201a\u201b\u201c\u201d\u201e\u2013\u2014\u2015")
+
+
+def utf8_stdio():
+    for stream, errors in ((sys.stdin, "surrogateescape"), (sys.stdout, "surrogateescape"),
+                           (sys.stderr, "backslashreplace")):
+        if stream and codecs.lookup(stream.encoding).name != "utf-8":
+            stream.reconfigure(encoding="utf-8", errors=errors)
+
+
+def child_text(data):
+    lines = []
+    for line in data.splitlines(keepends=True):
+        try:
+            lines.append(line.decode("utf-8"))
+        except UnicodeDecodeError:
+            lines.append(line.decode(locale.getencoding(), errors="replace"))
+    return "".join(lines)
+
+
+def shell_special(text):
+    return next((c for c in text if c in SHELL_SPECIAL or (c != " " and unicodedata.category(c)[0] in "CZ")), None)
 
 
 def note(*parts):
@@ -675,8 +700,12 @@ def pi_extension(runner):
 """.encode()
 
 
+def hook_args(runner):
+    return [Path(sys.executable).as_posix(), "-I", "-S", runner.as_posix(), "stop"]
+
+
 def stop_handler(runner):
-    args = [Path(sys.executable).as_posix(), "-I", "-S", runner.as_posix(), "stop"]
+    args = hook_args(runner)
     command = subprocess.list2cmdline(args) if os.name == "nt" else shlex.join(args)
     return {"type": "command", "command": command, "timeout": 120}
 
@@ -701,7 +730,7 @@ def last_failure(path):
 
 
 def stop():
-    event = json.load(sys.stdin)
+    event = json.loads(sys.stdin.buffer.read())
     google = event.get("hookEventName") == "Stop"
     if google:
         if not event.get("fullyIdle") or event.get("terminationReason") in ("USER_CANCELED", "ERROR"):
@@ -740,7 +769,7 @@ def stop():
     try:
         result = subprocess.run([sys.executable, "-I", "-S", runner, "work"], stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
-        output = result.stdout.decode(errors="replace")
+        output = child_text(result.stdout)
         if not result.returncode:
             if previous and last_failure(marker) == previous:
                 marker.unlink()
@@ -1304,7 +1333,7 @@ def main(argv=None, confirm=None):
     if args.commits and action != "audit":
         parser.error("unexpected arguments")
     if action == "expansion":
-        event = json.load(sys.stdin)
+        event = json.loads(sys.stdin.buffer.read())
         if event.get("command_name") == "fuselier" and event.get("hook_event_name") == "UserPromptExpansion":
             os.chdir(event["cwd"])
             arg = event.get("command_args", "").strip()
@@ -1535,6 +1564,7 @@ def main(argv=None, confirm=None):
 
 
 if __name__ == "__main__":
+    utf8_stdio()
     try:
         main()
     except KeyboardInterrupt:

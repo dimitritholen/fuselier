@@ -34,6 +34,12 @@ Restart `claude` or `codex` in your project. Try asking **“Use fuselier-verify
 
 [**fuselier-verify**](.agents/skills/fuselier-verify/SKILL.md) guides the agent through a focused check and asks it to report gaps. [**fuselier-correct**](.agents/skills/fuselier-correct/SKILL.md) asks it to trace a mistake to its cause and retest both the failure and a normal case.
 
+## Updating
+
+Each project clone keeps its own copy of the fuselier check runner. Updating your fuselier folder does not change projects that are already set up: they keep running the old copy. After an update, run the installer again inside each project clone and press **Enter** to apply. Linked worktrees share their clone's setup. Check that the summary lists the checks you expect for that project.
+
+If the summary says it keeps the existing approval, setup leaves the old runner in place. This happens when replacing the approval would drop something, such as a check you added yourself or learning history. To get the new runner, run the installer with `--customize`, leave profiles blank and choose **1 Continue**, **3 Project setup**, your project folder and **3 Choose checks and timing**. Then choose your checks, repairs and learning again, including any check you added yourself. Learning history starts over.
+
 ## Levels and checks
 
 Project checks need Python 3.11+. If it is missing, the summary offers to install it, and the system package manager may ask for an administrator password.
