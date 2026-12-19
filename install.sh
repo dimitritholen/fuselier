@@ -19,7 +19,8 @@ receipts=
 removes=
 fresh=
 e=$(printf '\033')
-off= dim= bold= g= pad=
+off= dim= bold= n= g= o= r= bar= pad=
+split= art= logo_small= last_label= problem=
 
 ui_size() {
     size=$(stty size 2>/dev/null) || return 1
@@ -95,6 +96,7 @@ ui_put() {
     room=$((width - ${#indent}))
     line=
     set -f
+    if [ -n "$split" ]; then IFS=$split; fi
     for word in $2; do
         if [ "${#word}" -gt "$room" ]; then
             case $word in "$HOME"/*) word="~${word#"$HOME"}" ;; esac
@@ -116,6 +118,7 @@ ui_put() {
             line=${line:+$line }$word
         fi
     done
+    if [ -n "$split" ]; then unset IFS; fi
     set +f
     ui_out "$1" "$indent$line"
 }
@@ -388,6 +391,10 @@ os=$(uname -s)
 orca=orca
 if [ "$os" = Linux ]; then orca='orca-ide'; fi
 
+controls() {
+    printf '%s' "$1" | LC_ALL=C tr '[:cntrl:]' '?' | LC_ALL=C sed "s/$(printf '\302[\200-\237]')/?/g"
+}
+
 digest() {
     if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi
 }
@@ -412,9 +419,9 @@ target() {
         2) skills=$HOME/.agents/skills ;;
         3) skills=$root/config/skills ;;
     esac
-    case $root$rules$skills in
-        *[[:cntrl:]]*) fail "fuselier does not accept line breaks, tabs or other control characters in profile paths: $(printf '%s' "$root" | tr '[:cntrl:]' '?'). Nothing changed." ;;
-    esac
+    if [ "$(controls "$root$rules$skills")" != "$root$rules$skills" ]; then
+        fail "fuselier does not accept line breaks, tabs or other control characters in profile paths: $(controls "$root"). Nothing changed."
+    fi
     id=$(printf '%s' "$root" | digest)
     owner=$1-${id%% *}
 }
@@ -501,6 +508,7 @@ if [ "$action" = Install ]; then check_releases; fi
 note "fuselier v$release from ${revision:-$source_dir}"
 newline='
 '
+tab='	'
 guidance=$(read_source AGENTS.md)
 correct=$(read_source .agents/skills/fuselier-correct/SKILL.md)
 verify=$(read_source .agents/skills/fuselier-verify/SKILL.md)
@@ -680,6 +688,43 @@ done
 
 short() {
     case $1 in "$HOME"/*) printf '~%s' "${1#"$HOME"}" ;; *) printf '%s' "$1" ;; esac
+}
+
+qcode_removals() {
+    gone=
+    if [ -f "$rules.qcode" ] && [ -f "$rules" ]; then gone="$(short "$rules").qcode"; fi
+    for skill in correct verify; do
+        if [ -f "$skills/qcode-$skill/SKILL.md.qcode" ] && [ -f "$skills/qcode-$skill/SKILL.md" ]; then gone="${gone:+$gone$tab}$(short "$skills")/qcode-$skill/SKILL.md and SKILL.md.qcode"; fi
+    done
+    if [ -n "$gone" ]; then removes="$removes$1$tab$gone$newline"; fi
+}
+
+profile_removals() {
+    removes=
+    i=0
+    for label in 'Claude Code' Codex 'Google Antigravity' 'Pi coding agent' OpenCode; do
+        i=$((i + 1))
+        case $selected in *"$i"*) target "$i"; qcode_removals "$label" ;; esac
+    done
+}
+
+removal_notes() {
+    while IFS= read -r removal; do
+        [ -n "$removal" ] || continue
+        text="Removes the old QCode skills and receipts for ${removal%%"$tab"*}:"
+        units=$(printf '%s' "$text" | tr ' ' '\t')
+        rest=${removal#*"$tab"}
+        while [ -n "$rest" ]; do
+            entry=${rest%%"$tab"*}
+            case $rest in *"$tab"*) rest=${rest#*"$tab"}; entry=$entry, ;; *) rest=; entry=$entry. ;; esac
+            text="$text $entry"
+            units=$units$tab$entry
+        done
+        if [ -n "$wrap" ] && [ "${#text}" -gt "$width" ]; then split=$tab; note "$units"; split=
+        else note "$text"; fi
+    done <<EOF
+$removes
+EOF
 }
 
 fact() {
@@ -989,12 +1034,7 @@ if [ "$action" = Install ] && [ -z "$customize" ]; then
         writes="$writes$(short "${rules%/*}")/	${rules##*/}$how	$newline"
         writes="$writes$(short "$skills")/	fuselier-correct	$newline$(short "$skills")/	fuselier-verify	$newline"
         receipts=1
-        gone=
-        if [ -f "$rules.qcode" ]; then gone="$(short "$rules").qcode"; fi
-        for skill in correct verify; do
-            if [ -f "$skills/qcode-$skill/SKILL.md.qcode" ]; then gone="${gone:+$gone, }$(short "$skills")/qcode-$skill/SKILL.md and SKILL.md.qcode"; fi
-        done
-        if [ -n "$gone" ]; then removes="${removes}Removes the old QCode skills and receipts for $name: $gone.$newline"; fi
+        qcode_removals "$name"
     done
     if [ -n "$plan" ]; then
         while IFS='	' read -r kind first second; do
@@ -1008,11 +1048,7 @@ EOF
     write_rows
     if [ -n "$removes" ]; then
         ui_blank
-        while IFS= read -r removal; do
-            if [ -n "$removal" ]; then note "$removal"; fi
-        done <<EOF
-$removes
-EOF
+        removal_notes
     fi
     if [ -n "$pending_python" ]; then
         ui_blank
@@ -1244,7 +1280,13 @@ for phase in owners review write; do
     [ -n "$selected" ] || break
     case $phase in
         review) ui_frame new 'Review the profile changes below' 30 ;;
-        write) if [ -n "$ui" ]; then ui_frame new 'Profile summary (unselected profiles skipped)' 30
+        write) if [ "$action" = Install ]; then
+                   reviewed=$removes
+                   profile_removals
+                   [ "$removes" = "$reviewed" ] ||
+                       fail 'Old QCode files changed after the review. Nothing written. Rerun the installer to review them again.'
+               fi
+               if [ -n "$ui" ]; then ui_frame new 'Profile summary (unselected profiles skipped)' 30
                else printf 'Profile summary (unselected profiles skipped)\n'; fi ;;
     esac
     i=0
@@ -1264,6 +1306,7 @@ for phase in owners review write; do
     done
     if [ "$phase" = review ]; then
         ui_blank
+        if [ "$action" = Install ]; then profile_removals; removal_notes; fi
         case $selected in *6*) note 'Orca mode only: uses the selected agent profiles.'
                                note 'Those profiles are also visible outside Orca.' ;; esac
         case $selected in *2*) note 'Codex skills are also visible to Pi, Antigravity and OpenCode.' ;; esac

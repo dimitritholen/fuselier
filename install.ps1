@@ -62,12 +62,12 @@ function Write-FuselierOut([string]$Text, [string]$Style) {
     $script:used++
 }
 
-function Write-FuselierLine([string]$Text, [string]$Style = '') {
+function Write-FuselierLine([string]$Text, [string]$Style = '', [string]$Split = ' ') {
     if (!$wrap -or $Text.Contains($esc) -or $Text.Length -le $width) { Write-FuselierOut $Text $Style; return }
     $indent = ' ' * ($Text.Length - $Text.TrimStart(' ').Length)
     $room = $width - $indent.Length
     $line = ''
-    foreach ($word in $Text.Split([char[]]' ', [StringSplitOptions]::RemoveEmptyEntries)) {
+    foreach ($word in $Text.Split([char[]]$Split, [StringSplitOptions]::RemoveEmptyEntries)) {
         if ($word.Length -gt $room -and $word.StartsWith("$env:USERPROFILE\", [StringComparison]::OrdinalIgnoreCase)) {
             $word = '~' + $word.Substring($env:USERPROFILE.Length)
         }
@@ -571,6 +571,24 @@ function ConvertTo-FuselierShort([string]$Path) {
     $Path
 }
 
+function Get-FuselierRemovals($Target, [string]$Label) {
+    $skills = Split-Path (Split-Path $Target.Paths[1])
+    $gone = @()
+    if ([IO.File]::Exists("$($Target.Paths[0]).qcode") -and [IO.File]::Exists($Target.Paths[0])) { $gone += "$(ConvertTo-FuselierShort $Target.Paths[0]).qcode" }
+    foreach ($skill in 'correct', 'verify') {
+        if ([IO.File]::Exists("$skills\qcode-$skill\SKILL.md.qcode") -and [IO.File]::Exists("$skills\qcode-$skill\SKILL.md")) { $gone += "$(ConvertTo-FuselierShort $skills)\qcode-$skill\SKILL.md and SKILL.md.qcode" }
+    }
+    if ($gone) { (@($Label) + $gone) -join "`t" }
+}
+
+function Write-FuselierRemoval([string]$Removal) {
+    $parts = $Removal.Split("`t")
+    $units = @("Removes the old QCode skills and receipts for $($parts[0]):".Split(' '))
+    for ($k = 1; $k -lt $parts.Count; $k++) { $units += $parts[$k] + $(if ($k -lt $parts.Count - 1) { ',' } else { '.' }) }
+    $text = $units -join ' '
+    if ($wrap -and $text.Length -gt $width) { Write-FuselierLine ($units -join "`t") $dim "`t" } else { Write-FuselierNote $text }
+}
+
 function Show-FuselierScreen([string]$Title, [int]$Body) {
     $script:lastLabel = ''
     Show-FuselierFrame $Title $Body
@@ -858,12 +876,7 @@ if ($action -eq 'Install' -and !$customize) {
         $skills = (ConvertTo-FuselierShort (Split-Path (Split-Path $targets[$i].Paths[1]))) + '\'
         foreach ($skill in 'fuselier-correct', 'fuselier-verify') { $writes.Add([pscustomobject]@{ Folder = $skills; Name = $skill; What = '' }) }
         $receipts = $true
-        $gone = @()
-        if ([IO.File]::Exists("$($targets[$i].Paths[0]).qcode")) { $gone += "$rules.qcode" }
-        foreach ($skill in 'correct', 'verify') {
-            if ([IO.File]::Exists("$(Split-Path (Split-Path $targets[$i].Paths[1]))\qcode-$skill\SKILL.md.qcode")) { $gone += "$($skills)qcode-$skill\SKILL.md and SKILL.md.qcode" }
-        }
-        if ($gone) { $removes += "Removes the old QCode skills and receipts for $($labels[$i]): $($gone -join ', ')." }
+        $removes += @(Get-FuselierRemovals $targets[$i] $labels[$i])
     }
     foreach ($line in @($plan | Where-Object { $_.StartsWith("row`tWrites`t") })) {
         $text = $line.Substring(11)
@@ -875,7 +888,7 @@ if ($action -eq 'Install' -and !$customize) {
     Write-FuselierWrites $writes $receipts
     if ($removes) {
         Write-FuselierLine ''
-        foreach ($removal in $removes) { Write-FuselierNote $removal }
+        foreach ($removal in $removes) { Write-FuselierRemoval $removal }
     }
     if ($manager) {
         Write-FuselierLine ''
@@ -1065,8 +1078,17 @@ $releaseIds = foreach ($i in 1..5) {
     if ($selected[6]) { $targets[$i-1].Owner = "o$($targets[$i-1].Owner)" }
     $targets[$i-1].Owner
 }
+function Get-FuselierProfileRemovals {
+    foreach ($target in $targets) {
+        if ($target.Owner -in $releaseIds) { Get-FuselierRemovals $target $labels[[array]::IndexOf($targets, $target)] }
+    }
+}
+
 foreach ($phase in 'review','write') {
     if (!$selected.Count) { break }
+    if ($phase -eq 'write' -and $action -eq 'Install' -and (@(Get-FuselierProfileRemovals) -join "`n") -ne ($removes -join "`n")) {
+        throw 'Old QCode files changed after the review. Nothing written. Rerun the installer to review them again.'
+    }
     if ($phase -eq 'review') { Show-FuselierFrame 'Review the profile changes below' 30 }
     elseif ($ui) { Show-FuselierFrame 'Profile summary (unselected profiles skipped)' 30 }
     else { Write-Host 'Profile summary (unselected profiles skipped)' }
@@ -1086,6 +1108,8 @@ foreach ($phase in 'review','write') {
     }
     if ($phase -eq 'review') {
         Write-FuselierLine ''
+        $removes = if ($action -eq 'Install') { @(Get-FuselierProfileRemovals) } else { @() }
+        foreach ($removal in $removes) { Write-FuselierRemoval $removal }
         if ($selected[6]) {
             Write-FuselierNote 'Orca mode only: uses the selected agent profiles.'
             Write-FuselierNote 'Those profiles are also visible outside Orca.'

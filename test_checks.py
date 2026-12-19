@@ -1,5 +1,6 @@
 import hashlib
 import json
+import locale
 import os
 import re
 from pathlib import Path
@@ -9,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+CHILD_ENCODING = locale.getencoding() if os.name == "nt" and sys.version_info < (3, 15) else None
 
 
 class Checks(unittest.TestCase):
@@ -29,7 +32,7 @@ class Checks(unittest.TestCase):
         self.hook = self.root / ".git/hooks/pre-commit"
 
     def call(self, *args, answer="", ok=True):
-        result = subprocess.run(args, input=answer, cwd=self.root, env=self.env, text=True,
+        result = subprocess.run(args, input=answer, cwd=self.root, env=self.env, text=True, encoding=CHILD_ENCODING,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.assertEqual(result.returncode == 0, ok, result.stdout)
         return result.stdout
@@ -508,7 +511,7 @@ class Installer(unittest.TestCase):
         with (project / ".git/hooks/pre-commit").open("a", newline="\n") as hook:
             hook.write(line + "\n")
         commit = subprocess.run(["git", "commit", "-qm", "first"], cwd=project, env=self.env, capture_output=True,
-                                text=True)
+                                text=True, encoding=CHILD_ENCODING)
         self.assertEqual(commit.returncode, 0, commit.stdout + commit.stderr)
         self.assertIn("fuselier: staged Git check passed.", commit.stdout + commit.stderr)
 
@@ -620,7 +623,8 @@ class Installer(unittest.TestCase):
         shfmt = self.stub("shfmt", "exit 0\n")
         self.env["PATH"] = str(self.bin) + os.pathsep + self.env["PATH"]
         subprocess.run([sys.executable, "-I", "-S", str(self.source / "checks.py"), "manual", "--dev", "--format", "shfmt",
-                        "src"], input="\nyes\n", cwd=project, env=self.env, check=True, capture_output=True, text=True)
+                        "src"], input="\nyes\n", cwd=project, env=self.env, check=True, capture_output=True, text=True,
+                       encoding=CHILD_ENCODING)
         approval = next(self.home.glob(".fuselier/*/approved.json"))
         before = approval.read_bytes()
         result = self.during_install(project, f"open({str(shfmt)!r}, 'a').write('# changed\\n')")
@@ -654,7 +658,8 @@ class Installer(unittest.TestCase):
     def test_existing_choices_are_kept(self):
         def approve(project, answers, *args):
             subprocess.run([sys.executable, "-I", "-S", str(self.source / "checks.py"), "manual", "--dev", *args],
-                           input=answers, cwd=project, env=self.env, check=True, capture_output=True, text=True)
+                           input=answers, cwd=project, env=self.env, check=True, capture_output=True, text=True,
+                           encoding=CHILD_ENCODING)
             return next(self.home.glob(".fuselier/*/approved.json")).parent
 
         learner = self.project(name="learner")
@@ -781,8 +786,8 @@ class Installer(unittest.TestCase):
         self.run_installer("\n1\n\n\n")
         self.assertEqual((skill.read_bytes(), receipt.read_bytes()), moved)
 
-    def converse(self, steps, cwd):
-        process = subprocess.Popen(self.installer(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    def converse(self, steps, cwd, *args):
+        process = subprocess.Popen(self.installer(*args), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, env=self.env, cwd=cwd)
         output = b""
         for marker, action, answer in steps:
@@ -945,7 +950,7 @@ class Installer(unittest.TestCase):
                 elif path.name.endswith(".hook"):
                     parts = ("receipts: ", ", .hook per hook")
                 elif path.parent == state:
-                    parts = (folder(state.parent), state.name[:12])
+                    parts = (folder(state.parent), state.name[:12], "(runner, approval, Pi hook)")
                 elif path.name == "SKILL.md":
                     parts = (folder(path.parent.parent), path.parent.name)
                 else:
@@ -956,8 +961,8 @@ class Installer(unittest.TestCase):
     def unwrapped(output):
         return re.sub(r"\s+", " ", re.sub(r"([\\/])\n +", r"\1", output))
 
-    def test_qcode_upgrade_names_the_files_it_removes(self):
-        root = self.home / ".claude"
+    def qcode_profile(self, root=None):
+        root = root or self.home / ".claude"
         owners = ":1-" + hashlib.sha256(str(root).encode()).hexdigest() + ":"
         legacy = {root / "CLAUDE.md": "<!-- qcode:start -->\nold rules\n<!-- qcode:end -->\n",
                   root / "skills" / "qcode-correct" / "SKILL.md": "old correct\n",
@@ -967,25 +972,109 @@ class Installer(unittest.TestCase):
             path.write_text(text, newline="", encoding="utf-8")
             signature = hashlib.sha256(f"{path} new {owners} 2 {text}".encode()).hexdigest()
             path.with_name(path.name + ".qcode").write_text(f"qcode-v1 new {owners} 2 {signature}\n", newline="")
+        return root, legacy
+
+    def test_qcode_upgrade_names_the_files_it_removes(self):
+        root, legacy = self.qcode_profile()
         output = self.run_installer("\n1\n\nn\n")
         sep = os.sep
         skills = f"~{sep}.claude{sep}skills{sep}"
-        self.assertIn(f"Removes the old QCode skills and receipts for Claude Code: ~{sep}.claude{sep}CLAUDE.md.qcode, "
-                      f"{skills}qcode-correct{sep}SKILL.md and SKILL.md.qcode, "
-                      f"{skills}qcode-verify{sep}SKILL.md and SKILL.md.qcode.", self.unwrapped(output))
+        removal = (f"Removes the old QCode skills and receipts for Claude Code: ~{sep}.claude{sep}CLAUDE.md.qcode, "
+                   f"{skills}qcode-correct{sep}SKILL.md and SKILL.md.qcode, "
+                   f"{skills}qcode-verify{sep}SKILL.md and SKILL.md.qcode.")
+        self.assertIn(removal, self.unwrapped(output))
+        customize = self.run_installer("1\n\n\n", "--customize")
+        self.assertIn("Cancelled. Profiles unchanged.", customize)
+        self.assertIn(removal, self.unwrapped(customize))
         self.assertTrue(all(path.is_file() for path in legacy))
         self.run_installer("\n1\n\n\n")
         gone = [*legacy][1:] + [path.with_name(path.name + ".qcode") for path in legacy]
         self.assertEqual([path for path in gone if path.exists()], [])
         self.assertIn("<!-- fuselier:start -->", (root / "CLAUDE.md").read_text(encoding="utf-8"))
 
+    def test_qcode_files_changed_at_confirm_are_not_removed(self):
+        aside = self.home.parent / "aside"
+        customize = [(b"q cancel", None, b"1\n\n"), (b"Type yes to apply: ", None, b"yes\n")]
+        default = [(b"(Enter keeps Balanced): ", None, b"\n"), (b"(Enter for none): ", None, b"1\n"),
+                   (b"Project folder: ", None, b"\n"), (b"Continue? [Y/n] ", None, b"\n")]
+        for args, steps, refusal in ((("--customize",), customize, "Old QCode files changed after the review."),
+                                     ((), default, "Agent guidance files changed after the summary.")):
+            for change in ("restore skill and receipt", "remove skill only"):
+                with self.subTest(args=args, change=change):
+                    shutil.rmtree(self.home)
+                    self.home.mkdir()
+                    verify = self.qcode_profile()[0] / "skills" / "qcode-verify"
+                    if change.startswith("restore"):
+                        shutil.move(verify, aside)
+                    changed = {}
+
+                    def act():
+                        if change.startswith("restore"):
+                            shutil.move(aside, verify)
+                        else:
+                            (verify / "SKILL.md").unlink()
+                        changed.update(self.snapshot(self.home))
+
+                    run = [(marker, act if marker == steps[-1][0] else None, answer) for marker, _, answer in steps]
+                    code, output = self.converse(run, self.home, *args)
+                    review = output[:output.index(steps[-1][0].decode())]
+                    self.assertIn("Removes the old QCode skills and receipts for Claude Code", review)
+                    self.assertEqual("qcode-verify" in review, not change.startswith("restore"))
+                    self.assertNotEqual(code, 0, output)
+                    self.assertIn(refusal + " Nothing written.", self.unwrapped(output))
+                    self.assertEqual(self.snapshot(self.home), changed)
+
+    @unittest.skipIf(os.name == "nt", "needs a POSIX pseudo-terminal")
+    def test_inherited_split_does_not_change_wrapped_paths(self):
+        name = "a-very-long-name-of-a-project-folder-that-does-not-exist"
+        output, exit_code, _ = self.terminal(
+            ["sh", str(self.source / "install.sh")],
+            [(b"(Enter keeps Balanced): ", b"\r"), (b"(Enter for none): ", b"1\r"),
+             (b"Project folder: ", f"{self.home / name}\r".encode()), (b"Project folder: ", b"\r"),
+             (b"Continue? [Y/n] ", b"n\r")], rows=24, cols=80, NO_COLOR="1", split="-")
+        self.assertEqual(exit_code, 0, output)
+        self.assertIn(f"{name}.", output)
+
+    @unittest.skipIf(os.name == "nt", "needs a POSIX pseudo-terminal")
+    def test_wrapped_removal_note_keeps_paths_whole(self):
+        root = self.home / "team  files"
+        self.env["CLAUDE_CONFIG_DIR"] = str(root)
+        self.qcode_profile(root)
+        output, exit_code, _ = self.terminal(["sh", str(self.source / "install.sh"), "--customize"],
+                                             [(b"q cancel\r\n", b"1"), (b"q cancel\r\n", b"\r"),
+                                              (b"Type yes to apply: ", b"\r")], rows=24, cols=80, NO_COLOR="1")
+        self.assertEqual(exit_code, 0, output)
+        note = output[output.index("Removes the old QCode"):output.index("Type yes to apply: ")]
+        self.assertGreater(len(note.splitlines()), 2, note)
+        for entry in ("~/team  files/CLAUDE.md.qcode,", "~/team  files/skills/qcode-correct/SKILL.md and SKILL.md.qcode,",
+                      "~/team  files/skills/qcode-verify/SKILL.md and SKILL.md.qcode."):
+            self.assertIn(entry, note)
+
     def test_control_characters_in_profile_paths_are_refused(self):
-        self.env["CLAUDE_CONFIG_DIR"] = str(self.home / "team\tfiles")
         before = self.snapshot(self.home)
+        for name in ("team\tfiles", "team\x85files"):
+            with self.subTest(name=repr(name)):
+                self.env["CLAUDE_CONFIG_DIR"] = str(self.home / name)
+                result = subprocess.run(self.installer(), input="\n1\n\n\n", env=self.env, capture_output=True,
+                                        text=True, encoding="utf-8", cwd=self.home)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("control characters", result.stdout + result.stderr)
+                self.assertIn("team?files", re.sub(r"\s+", "", result.stdout + result.stderr))
+                self.assertEqual(self.snapshot(self.home), before)
+        root = self.home / "team's files é Δ 東京"
+        self.env["CLAUDE_CONFIG_DIR"] = str(root)
         result = subprocess.run(self.installer(), input="\n1\n\n\n", env=self.env, capture_output=True, text=True,
-                                encoding="utf-8", cwd=self.home)
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn("control characters", result.stdout + result.stderr)
+                                encoding="utf-8", errors="replace", cwd=self.home)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("<!-- fuselier:start -->", (root / "CLAUDE.md").read_text(encoding="utf-8"))
+
+    def test_refused_project_folder_is_explained_in_plain_mode(self):
+        missing = self.home / "no such folder"
+        before = self.snapshot(self.home)
+        output = self.run_installer(f"\n1\n{missing}\n\nn\n")
+        self.assertIn(f"No folder at {missing}.", self.unwrapped(output))
+        self.assertEqual(output.count("Project folder: "), 2)
+        self.assertIn("Cancelled. Nothing changed.", output)
         self.assertEqual(self.snapshot(self.home), before)
 
     def test_long_hook_folder_is_shown_in_full(self):
