@@ -1477,8 +1477,10 @@ class Installer(unittest.TestCase):
                                               (b"\0338", b"\r"), (b"\0338", b"n\r")],
                                              COLORTERM="truecolor", PATH="/usr/bin:/bin")
         self.assertEqual(exit_code, 0, output)
-        self.assertIn("\033[48;2;58;58;66m\033[1m\u25b6 2 Balanced", output)
-        self.assertIn("\033[48;2;58;58;66m\033[1m\u25b6 3 Strict", output)
+        name = self.env.get("LC_ALL") or self.env.get("LC_CTYPE") or self.env.get("LANG", "")
+        marker = "\u25b6" if re.search("utf-?8", name, re.I) else ">"
+        self.assertIn(f"\033[48;2;58;58;66m\033[1m{marker} 2 Balanced", output)
+        self.assertIn(f"\033[48;2;58;58;66m\033[1m{marker} 3 Strict", output)
         self.assertIn("Strict, saved in ~/.fuselier/level", output)
         self.assertIn("Cancelled. Nothing changed.", output)
         self.assertFalse((self.home / ".fuselier").exists())
