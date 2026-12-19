@@ -945,7 +945,7 @@ class Installer(unittest.TestCase):
                 elif path.name.endswith(".hook"):
                     parts = ("receipts: ", ", .hook per hook")
                 elif path.parent == state:
-                    parts = (folder(state.parent), state.name[:12])
+                    parts = (folder(state.parent), state.name[:12], "(runner, approval, Pi hook)")
                 elif path.name == "SKILL.md":
                     parts = (folder(path.parent.parent), path.parent.name)
                 else:
@@ -970,9 +970,13 @@ class Installer(unittest.TestCase):
         output = self.run_installer("\n1\n\nn\n")
         sep = os.sep
         skills = f"~{sep}.claude{sep}skills{sep}"
-        self.assertIn(f"Removes the old QCode skills and receipts for Claude Code: ~{sep}.claude{sep}CLAUDE.md.qcode, "
-                      f"{skills}qcode-correct{sep}SKILL.md and SKILL.md.qcode, "
-                      f"{skills}qcode-verify{sep}SKILL.md and SKILL.md.qcode.", self.unwrapped(output))
+        removal = (f"Removes the old QCode skills and receipts for Claude Code: ~{sep}.claude{sep}CLAUDE.md.qcode, "
+                   f"{skills}qcode-correct{sep}SKILL.md and SKILL.md.qcode, "
+                   f"{skills}qcode-verify{sep}SKILL.md and SKILL.md.qcode.")
+        self.assertIn(removal, self.unwrapped(output))
+        customize = self.run_installer("1\n\n\n", "--customize")
+        self.assertIn("Cancelled. Profiles unchanged.", customize)
+        self.assertIn(removal, self.unwrapped(customize))
         self.assertTrue(all(path.is_file() for path in legacy))
         self.run_installer("\n1\n\n\n")
         gone = [*legacy][1:] + [path.with_name(path.name + ".qcode") for path in legacy]
@@ -980,13 +984,22 @@ class Installer(unittest.TestCase):
         self.assertIn("<!-- fuselier:start -->", (root / "CLAUDE.md").read_text(encoding="utf-8"))
 
     def test_control_characters_in_profile_paths_are_refused(self):
-        self.env["CLAUDE_CONFIG_DIR"] = str(self.home / "team\tfiles")
         before = self.snapshot(self.home)
+        for name in ("team\tfiles", "team\x85files"):
+            with self.subTest(name=repr(name)):
+                self.env["CLAUDE_CONFIG_DIR"] = str(self.home / name)
+                result = subprocess.run(self.installer(), input="\n1\n\n\n", env=self.env, capture_output=True,
+                                        text=True, encoding="utf-8", cwd=self.home)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("control characters", result.stdout + result.stderr)
+                self.assertIn("team?files", re.sub(r"\s+", "", result.stdout + result.stderr))
+                self.assertEqual(self.snapshot(self.home), before)
+        root = self.home / "team's files é Δ 東京"
+        self.env["CLAUDE_CONFIG_DIR"] = str(root)
         result = subprocess.run(self.installer(), input="\n1\n\n\n", env=self.env, capture_output=True, text=True,
-                                encoding="utf-8", cwd=self.home)
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn("control characters", result.stdout + result.stderr)
-        self.assertEqual(self.snapshot(self.home), before)
+                                encoding="utf-8", errors="replace", cwd=self.home)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("<!-- fuselier:start -->", (root / "CLAUDE.md").read_text(encoding="utf-8"))
 
     def test_long_hook_folder_is_shown_in_full(self):
         project = self.project()

@@ -571,6 +571,16 @@ function ConvertTo-FuselierShort([string]$Path) {
     $Path
 }
 
+function Get-FuselierRemovals($Target, [string]$Label) {
+    $skills = Split-Path (Split-Path $Target.Paths[1])
+    $gone = @()
+    if ([IO.File]::Exists("$($Target.Paths[0]).qcode")) { $gone += "$(ConvertTo-FuselierShort $Target.Paths[0]).qcode" }
+    foreach ($skill in 'correct', 'verify') {
+        if ([IO.File]::Exists("$skills\qcode-$skill\SKILL.md.qcode")) { $gone += "$(ConvertTo-FuselierShort $skills)\qcode-$skill\SKILL.md and SKILL.md.qcode" }
+    }
+    if ($gone) { "Removes the old QCode skills and receipts for ${Label}: $($gone -join ', ')." }
+}
+
 function Show-FuselierScreen([string]$Title, [int]$Body) {
     $script:lastLabel = ''
     Show-FuselierFrame $Title $Body
@@ -858,12 +868,7 @@ if ($action -eq 'Install' -and !$customize) {
         $skills = (ConvertTo-FuselierShort (Split-Path (Split-Path $targets[$i].Paths[1]))) + '\'
         foreach ($skill in 'fuselier-correct', 'fuselier-verify') { $writes.Add([pscustomobject]@{ Folder = $skills; Name = $skill; What = '' }) }
         $receipts = $true
-        $gone = @()
-        if ([IO.File]::Exists("$($targets[$i].Paths[0]).qcode")) { $gone += "$rules.qcode" }
-        foreach ($skill in 'correct', 'verify') {
-            if ([IO.File]::Exists("$(Split-Path (Split-Path $targets[$i].Paths[1]))\qcode-$skill\SKILL.md.qcode")) { $gone += "$($skills)qcode-$skill\SKILL.md and SKILL.md.qcode" }
-        }
-        if ($gone) { $removes += "Removes the old QCode skills and receipts for $($labels[$i]): $($gone -join ', ')." }
+        $removes += @(Get-FuselierRemovals $targets[$i] $labels[$i])
     }
     foreach ($line in @($plan | Where-Object { $_.StartsWith("row`tWrites`t") })) {
         $text = $line.Substring(11)
@@ -1065,6 +1070,7 @@ $releaseIds = foreach ($i in 1..5) {
     if ($selected[6]) { $targets[$i-1].Owner = "o$($targets[$i-1].Owner)" }
     $targets[$i-1].Owner
 }
+$removes = @()
 foreach ($phase in 'review','write') {
     if (!$selected.Count) { break }
     if ($phase -eq 'review') { Show-FuselierFrame 'Review the profile changes below' 30 }
@@ -1083,9 +1089,11 @@ foreach ($phase in 'review','write') {
                 Write-Warning "Skip ${path}: $_"
             }
         }
+        if ($phase -eq 'review' -and $action -eq 'Install') { $removes += @(Get-FuselierRemovals $target $labels[$i]) }
     }
     if ($phase -eq 'review') {
         Write-FuselierLine ''
+        foreach ($removal in $removes) { Write-FuselierNote $removal }
         if ($selected[6]) {
             Write-FuselierNote 'Orca mode only: uses the selected agent profiles.'
             Write-FuselierNote 'Those profiles are also visible outside Orca.'

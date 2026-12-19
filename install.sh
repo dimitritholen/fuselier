@@ -388,6 +388,10 @@ os=$(uname -s)
 orca=orca
 if [ "$os" = Linux ]; then orca='orca-ide'; fi
 
+controls() {
+    printf '%s' "$1" | LC_ALL=C tr '[:cntrl:]' '?' | LC_ALL=C sed "s/$(printf '\302[\200-\237]')/?/g"
+}
+
 digest() {
     if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi
 }
@@ -412,9 +416,9 @@ target() {
         2) skills=$HOME/.agents/skills ;;
         3) skills=$root/config/skills ;;
     esac
-    case $root$rules$skills in
-        *[[:cntrl:]]*) fail "fuselier does not accept line breaks, tabs or other control characters in profile paths: $(printf '%s' "$root" | tr '[:cntrl:]' '?'). Nothing changed." ;;
-    esac
+    if [ "$(controls "$root$rules$skills")" != "$root$rules$skills" ]; then
+        fail "fuselier does not accept line breaks, tabs or other control characters in profile paths: $(controls "$root"). Nothing changed."
+    fi
     id=$(printf '%s' "$root" | digest)
     owner=$1-${id%% *}
 }
@@ -680,6 +684,23 @@ done
 
 short() {
     case $1 in "$HOME"/*) printf '~%s' "${1#"$HOME"}" ;; *) printf '%s' "$1" ;; esac
+}
+
+qcode_removals() {
+    gone=
+    if [ -f "$rules.qcode" ]; then gone="$(short "$rules").qcode"; fi
+    for skill in correct verify; do
+        if [ -f "$skills/qcode-$skill/SKILL.md.qcode" ]; then gone="${gone:+$gone, }$(short "$skills")/qcode-$skill/SKILL.md and SKILL.md.qcode"; fi
+    done
+    if [ -n "$gone" ]; then removes="${removes}Removes the old QCode skills and receipts for $1: $gone.$newline"; fi
+}
+
+removal_notes() {
+    while IFS= read -r removal; do
+        if [ -n "$removal" ]; then note "$removal"; fi
+    done <<EOF
+$removes
+EOF
 }
 
 fact() {
@@ -989,12 +1010,7 @@ if [ "$action" = Install ] && [ -z "$customize" ]; then
         writes="$writes$(short "${rules%/*}")/	${rules##*/}$how	$newline"
         writes="$writes$(short "$skills")/	fuselier-correct	$newline$(short "$skills")/	fuselier-verify	$newline"
         receipts=1
-        gone=
-        if [ -f "$rules.qcode" ]; then gone="$(short "$rules").qcode"; fi
-        for skill in correct verify; do
-            if [ -f "$skills/qcode-$skill/SKILL.md.qcode" ]; then gone="${gone:+$gone, }$(short "$skills")/qcode-$skill/SKILL.md and SKILL.md.qcode"; fi
-        done
-        if [ -n "$gone" ]; then removes="${removes}Removes the old QCode skills and receipts for $name: $gone.$newline"; fi
+        qcode_removals "$name"
     done
     if [ -n "$plan" ]; then
         while IFS='	' read -r kind first second; do
@@ -1008,11 +1024,7 @@ EOF
     write_rows
     if [ -n "$removes" ]; then
         ui_blank
-        while IFS= read -r removal; do
-            if [ -n "$removal" ]; then note "$removal"; fi
-        done <<EOF
-$removes
-EOF
+        removal_notes
     fi
     if [ -n "$pending_python" ]; then
         ui_blank
@@ -1261,9 +1273,11 @@ for phase in owners review write; do
         elif [ -n "$ui" ]; then ui_put "$bold" "$label"
         fi
         manage_target
+        if [ "$phase" = review ] && [ "$action" = Install ]; then qcode_removals "$label"; fi
     done
     if [ "$phase" = review ]; then
         ui_blank
+        removal_notes
         case $selected in *6*) note 'Orca mode only: uses the selected agent profiles.'
                                note 'Those profiles are also visible outside Orca.' ;; esac
         case $selected in *2*) note 'Codex skills are also visible to Pi, Antigravity and OpenCode.' ;; esac
