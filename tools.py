@@ -733,7 +733,7 @@ def hook_change(client, path, state, remove):
         status = "remove" if receipt else "absent"
     elif matches == [entry]:
         status = "present"
-    elif entry != previous and matches == [previous] and receipt == owned(previous):
+    elif entry != previous and matches == [previous] and receipt == owned(previous) == owned(matches[0]):
         status = "update"
     elif matches or receipt:
         q.fail("conflicting entry or receipt. Review manually.")
@@ -753,7 +753,7 @@ def hook_status(client, path, state):
 def completion(client, path, state, remove, confirmed=False, expect=None):
     change = hook_change(client, path, state, remove)
     status, groups, matches, receipt, marker = (change[key] for key in ("status", "groups", "matches", "receipt", "marker"))
-    if expect and status != expect:
+    if expect is not None and status != expect:
         q.fail("the completion hook changed after the summary. Nothing written. Rerun the installer.")
     if status == "absent":
         return "Skipped. No managed entry"
@@ -1083,8 +1083,7 @@ def apply_plan(level, folder, clients, digest):
     hooked = []
     for (client, name, path), status in setup["hooks"]:
         try:
-            outcome = completion(client, path, setup["state"], False, confirmed=True,
-                                 expect=None if status.startswith("error") else status)
+            outcome = completion(client, path, setup["state"], False, confirmed=True, expect=status)
         except SystemExit as error:
             outcome = f"Skipped. {str(error).removeprefix('fuselier: ')}"
         print(f"row\tHook\t{name}: {outcome}", flush=True)
