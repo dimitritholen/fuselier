@@ -19,7 +19,7 @@ receipts=
 removes=
 fresh=
 e=$(printf '\033')
-off= dim= bold= g= pad=
+off= dim= bold= n= g= o= r= bar= pad=
 
 ui_size() {
     size=$(stty size 2>/dev/null) || return 1

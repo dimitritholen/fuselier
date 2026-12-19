@@ -1001,6 +1001,15 @@ class Installer(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("<!-- fuselier:start -->", (root / "CLAUDE.md").read_text(encoding="utf-8"))
 
+    def test_refused_project_folder_is_explained_in_plain_mode(self):
+        missing = self.home / "no such folder"
+        before = self.snapshot(self.home)
+        output = self.run_installer(f"\n1\n{missing}\n\nn\n")
+        self.assertIn(f"No folder at {missing}.", self.unwrapped(output))
+        self.assertEqual(output.count("Project folder: "), 2)
+        self.assertIn("Cancelled. Nothing changed.", output)
+        self.assertEqual(self.snapshot(self.home), before)
+
     def test_long_hook_folder_is_shown_in_full(self):
         project = self.project()
         for name in ("make", "claude"):
