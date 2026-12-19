@@ -17,6 +17,21 @@ ANSI_PIPE = ("import runpy, sys\n"
              "sys.stderr.reconfigure(encoding='cp1252', errors='backslashreplace')\n"
              "sys.argv = sys.argv[1:]\n"
              "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+STUB_CHECKS = """for shell in shells:
+    subprocess.run([*shell, 'fuselier strict'])
+if os.name == 'nt':
+    folder = os.environ['PATH'].split(os.pathsep)[0]
+    data = [open(os.path.join(folder, name), 'rb').read() for name in ('fuselier', 'fuselier.cmd')]
+    print('launchers ascii', all(max(item) < 128 for item in data), flush=True)
+    for drop in (['FUSELIER_RUNNER'], ['FUSELIER_PYTHON'], ['FUSELIER_RUNNER', 'FUSELIER_PYTHON']):
+        env = {key: value for key, value in os.environ.items() if key not in drop}
+        for shell in shells:
+            result = subprocess.run([*shell, 'fuselier status'], env=env, capture_output=True, text=True, errors='replace')
+            text = result.stdout + result.stderr
+            print('missing', '+'.join(drop), shell[0], 'failed' if result.returncode else 'exit-0',
+                  'lost-message' if 'lost FUSELIER_PYTHON or FUSELIER_RUNNER' in text else 'no-message', flush=True)
+            print(ascii(text.strip()), flush=True)
+"""
 NON_ASCII = "caf\u00e9 \u0394 \u6771\u4eac"
 
 
@@ -305,8 +320,8 @@ class Checks(unittest.TestCase):
         client = self.root.parent / "client"
         client.mkdir()
         stub = client / "stub.py"
-        stub.write_text(f"import subprocess\nfor shell in {shells!r}:\n"
-                        "    subprocess.run([*shell, 'fuselier strict'])\n", encoding="utf-8")
+        stub.write_text(f"import os, subprocess\nshells = {shells!r}\n" + STUB_CHECKS, encoding="utf-8")
+        (self.root / "__main__.py").write_text("print('project code ran')\n")
         if os.name == "nt":
             (client / "claude.cmd").write_text(f'@"{sys.executable}" -I -S "{stub}"\r\n', encoding="mbcs")
         else:
@@ -318,6 +333,13 @@ class Checks(unittest.TestCase):
                "sys.argv = sys.argv[1:]\nrunpy.run_path(sys.argv[0], run_name='__main__')\n")
         output = self.call(sys.executable, "-I", "-S", "-c", tty, runner, "start", "claude")
         self.assertEqual(output.count("Strict (session)"), len(shells), output)
+        if os.name == "nt":
+            self.assertIn("launchers ascii True", output)
+            missing = [line for line in output.splitlines() if line.startswith("missing ")]
+            self.assertEqual(len(missing), 3 * len(shells), output)
+            for line in missing:
+                self.assertTrue(line.endswith(" failed lost-message"), line)
+            self.assertNotIn("project code ran", output)
 
     def test_levels(self):
         self.stage("bad.py", "raise SystemExit(4)")
