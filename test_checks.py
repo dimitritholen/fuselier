@@ -1,5 +1,6 @@
 import hashlib
 import json
+import locale
 import os
 import re
 from pathlib import Path
@@ -9,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+CHILD_ENCODING = "utf-8" if sys.version_info >= (3, 15) else locale.getencoding()
 
 
 class Checks(unittest.TestCase):
@@ -29,7 +32,7 @@ class Checks(unittest.TestCase):
         self.hook = self.root / ".git/hooks/pre-commit"
 
     def call(self, *args, answer="", ok=True):
-        result = subprocess.run(args, input=answer, cwd=self.root, env=self.env, text=True,
+        result = subprocess.run(args, input=answer, cwd=self.root, env=self.env, text=True, encoding=CHILD_ENCODING,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.assertEqual(result.returncode == 0, ok, result.stdout)
         return result.stdout
@@ -508,7 +511,7 @@ class Installer(unittest.TestCase):
         with (project / ".git/hooks/pre-commit").open("a", newline="\n") as hook:
             hook.write(line + "\n")
         commit = subprocess.run(["git", "commit", "-qm", "first"], cwd=project, env=self.env, capture_output=True,
-                                text=True)
+                                text=True, encoding=CHILD_ENCODING)
         self.assertEqual(commit.returncode, 0, commit.stdout + commit.stderr)
         self.assertIn("fuselier: staged Git check passed.", commit.stdout + commit.stderr)
 
@@ -620,7 +623,8 @@ class Installer(unittest.TestCase):
         shfmt = self.stub("shfmt", "exit 0\n")
         self.env["PATH"] = str(self.bin) + os.pathsep + self.env["PATH"]
         subprocess.run([sys.executable, "-I", "-S", str(self.source / "checks.py"), "manual", "--dev", "--format", "shfmt",
-                        "src"], input="\nyes\n", cwd=project, env=self.env, check=True, capture_output=True, text=True)
+                        "src"], input="\nyes\n", cwd=project, env=self.env, check=True, capture_output=True, text=True,
+                       encoding=CHILD_ENCODING)
         approval = next(self.home.glob(".fuselier/*/approved.json"))
         before = approval.read_bytes()
         result = self.during_install(project, f"open({str(shfmt)!r}, 'a').write('# changed\\n')")
@@ -654,7 +658,8 @@ class Installer(unittest.TestCase):
     def test_existing_choices_are_kept(self):
         def approve(project, answers, *args):
             subprocess.run([sys.executable, "-I", "-S", str(self.source / "checks.py"), "manual", "--dev", *args],
-                           input=answers, cwd=project, env=self.env, check=True, capture_output=True, text=True)
+                           input=answers, cwd=project, env=self.env, check=True, capture_output=True, text=True,
+                           encoding=CHILD_ENCODING)
             return next(self.home.glob(".fuselier/*/approved.json")).parent
 
         learner = self.project(name="learner")
@@ -781,8 +786,8 @@ class Installer(unittest.TestCase):
         self.run_installer("\n1\n\n\n")
         self.assertEqual((skill.read_bytes(), receipt.read_bytes()), moved)
 
-    def converse(self, steps, cwd):
-        process = subprocess.Popen(self.installer(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    def converse(self, steps, cwd, *args):
+        process = subprocess.Popen(self.installer(*args), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, env=self.env, cwd=cwd)
         output = b""
         for marker, action, answer in steps:
@@ -956,8 +961,8 @@ class Installer(unittest.TestCase):
     def unwrapped(output):
         return re.sub(r"\s+", " ", re.sub(r"([\\/])\n +", r"\1", output))
 
-    def test_qcode_upgrade_names_the_files_it_removes(self):
-        root = self.home / ".claude"
+    def qcode_profile(self, root=None):
+        root = root or self.home / ".claude"
         owners = ":1-" + hashlib.sha256(str(root).encode()).hexdigest() + ":"
         legacy = {root / "CLAUDE.md": "<!-- qcode:start -->\nold rules\n<!-- qcode:end -->\n",
                   root / "skills" / "qcode-correct" / "SKILL.md": "old correct\n",
@@ -967,6 +972,10 @@ class Installer(unittest.TestCase):
             path.write_text(text, newline="", encoding="utf-8")
             signature = hashlib.sha256(f"{path} new {owners} 2 {text}".encode()).hexdigest()
             path.with_name(path.name + ".qcode").write_text(f"qcode-v1 new {owners} 2 {signature}\n", newline="")
+        return root, legacy
+
+    def test_qcode_upgrade_names_the_files_it_removes(self):
+        root, legacy = self.qcode_profile()
         output = self.run_installer("\n1\n\nn\n")
         sep = os.sep
         skills = f"~{sep}.claude{sep}skills{sep}"
@@ -982,6 +991,47 @@ class Installer(unittest.TestCase):
         gone = [*legacy][1:] + [path.with_name(path.name + ".qcode") for path in legacy]
         self.assertEqual([path for path in gone if path.exists()], [])
         self.assertIn("<!-- fuselier:start -->", (root / "CLAUDE.md").read_text(encoding="utf-8"))
+
+    def test_qcode_files_restored_at_confirm_are_not_removed(self):
+        aside = self.home.parent / "aside"
+        customize = [(b"q cancel", None, b"1\n\n"), (b"Type yes to apply: ", None, b"yes\n")]
+        default = [(b"(Enter keeps Balanced): ", None, b"\n"), (b"(Enter for none): ", None, b"1\n"),
+                   (b"Project folder: ", None, b"\n"), (b"Continue? [Y/n] ", None, b"\n")]
+        for args, steps, refusal in ((("--customize",), customize, "Old QCode files changed after the review."),
+                                     ((), default, "Agent guidance files changed after the summary.")):
+            with self.subTest(args=args):
+                shutil.rmtree(self.home)
+                self.home.mkdir()
+                verify = self.qcode_profile()[0] / "skills" / "qcode-verify"
+                shutil.move(verify, aside)
+                restored = {}
+
+                def restore():
+                    shutil.move(aside, verify)
+                    restored.update(self.snapshot(self.home))
+
+                steps = [(marker, restore if marker == steps[-1][0] else None, answer) for marker, _, answer in steps]
+                code, output = self.converse(steps, self.home, *args)
+                self.assertIn("Removes the old QCode skills and receipts for Claude Code", output)
+                self.assertNotIn("qcode-verify", output[:output.index(steps[-1][0].decode())])
+                self.assertNotEqual(code, 0, output)
+                self.assertIn(refusal + " Nothing written.", self.unwrapped(output))
+                self.assertEqual(self.snapshot(self.home), restored)
+
+    @unittest.skipIf(os.name == "nt", "needs a POSIX pseudo-terminal")
+    def test_wrapped_removal_note_keeps_paths_whole(self):
+        root = self.home / "team  files"
+        self.env["CLAUDE_CONFIG_DIR"] = str(root)
+        self.qcode_profile(root)
+        output, exit_code, _ = self.terminal(["sh", str(self.source / "install.sh"), "--customize"],
+                                             [(b"q cancel\r\n", b"1"), (b"q cancel\r\n", b"\r"),
+                                              (b"Type yes to apply: ", b"\r")], rows=24, cols=80, NO_COLOR="1")
+        self.assertEqual(exit_code, 0, output)
+        note = output[output.index("Removes the old QCode"):output.index("Type yes to apply: ")]
+        self.assertGreater(len(note.splitlines()), 2, note)
+        for entry in ("~/team  files/CLAUDE.md.qcode,", "~/team  files/skills/qcode-correct/SKILL.md and SKILL.md.qcode,",
+                      "~/team  files/skills/qcode-verify/SKILL.md and SKILL.md.qcode."):
+            self.assertIn(entry, note)
 
     def test_control_characters_in_profile_paths_are_refused(self):
         before = self.snapshot(self.home)
