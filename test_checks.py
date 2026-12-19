@@ -11,7 +11,19 @@ import sys
 import tempfile
 import unittest
 
-CHILD_ENCODING = locale.getencoding() if os.name == "nt" and sys.version_info < (3, 15) else None
+ANSI_PIPE = ("import runpy, sys\n"
+             "sys.stdin.reconfigure(encoding='cp1252', errors='surrogateescape')\n"
+             "sys.stdout.reconfigure(encoding='cp1252', errors='surrogateescape')\n"
+             "sys.stderr.reconfigure(encoding='cp1252', errors='backslashreplace')\n"
+             "sys.argv = sys.argv[1:]\n"
+             "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+NON_ASCII = "caf\u00e9 \u0394 \u6771\u4eac"
+
+
+def piped(*args):
+    if os.name == "nt":
+        return [sys.executable, "-I", "-S", *map(str, args)]
+    return [sys.executable, "-I", "-S", "-c", ANSI_PIPE, *map(str, args)]
 
 
 class Checks(unittest.TestCase):
@@ -32,8 +44,8 @@ class Checks(unittest.TestCase):
         self.hook = self.root / ".git/hooks/pre-commit"
 
     def call(self, *args, answer="", ok=True):
-        result = subprocess.run(args, input=answer, cwd=self.root, env=self.env, text=True, encoding=CHILD_ENCODING,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        result = subprocess.run(args, input=answer, cwd=self.root, env=self.env, text=True, encoding="utf-8",
+                                errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.assertEqual(result.returncode == 0, ok, result.stdout)
         return result.stdout
 
@@ -307,6 +319,61 @@ class Checks(unittest.TestCase):
         (self.root / "bad.py").rename(self.root.parent / "removed.py")
         self.assertIn("failed (2)", self.cli("work", ok=False))
 
+    def project_with_check(self, check, pattern="*", name="proj-\u00e9-\u0394-\u6771\u4eac"):
+        self.root = self.root.parent / name
+        self.root.mkdir()
+        self.git("init", "-q")
+        self.git("config", "user.name", "Test")
+        self.git("config", "user.email", "test@example.invalid")
+        self.stage("say.py", check)
+        self.git("commit", "-qm", "base")
+        self.call(sys.executable, "-X", "utf8", "-I", "-S", self.tool, "enable", "--dev",
+                  answer=json.dumps([".", pattern, sys.executable, "say.py"]) + "\n\nyes\n")
+        return next(self.root.parent.glob(".fuselier/*/checks.py"))
+
+    def stop_event(self, runner):
+        event = dict(cwd=str(self.root), hook_event_name="Stop", stop_hook_active=False,
+                     last_assistant_message=f"Fixed the \u201cexport\u201d bug in {NON_ASCII}.")
+        return json.loads(self.call(*piped(runner, "stop"), answer=json.dumps(event, ensure_ascii=False)))
+
+    def test_stop_hook_reads_a_utf8_event_for_a_non_ascii_project(self):
+        runner = self.project_with_check("import sys\n"
+                                        f"sys.stdout.buffer.write({NON_ASCII!r}.encode() + b'\\n')\n"
+                                        "sys.exit(1)\n")
+        (self.root / "data.txt").write_text("changed\n")
+        response = self.stop_event(runner)
+        self.assertIn("fuselier warning", response["systemMessage"])
+        self.assertIn(NON_ASCII, response["systemMessage"])
+
+    def test_piped_work_and_check_print_non_ascii_names(self):
+        self.project_with_check("print('ok')\n", pattern="*.py")
+        self.stage("\u6771\u4eac.txt", "notes\n")
+        self.stage("\u0394.py", "x = 1\n")
+        for action in ("work", "check"):
+            output = self.call(*piped(self.tool, action))
+            self.assertIn("'\u6771\u4eac.txt'", output)
+            self.assertIn("'\u0394.py' -> '.'", output)
+            self.assertIn("1 project command(s) exited successfully.", output)
+
+    def test_commit_hook_with_captured_output_and_non_ascii_name(self):
+        self.project_with_check("print('ok')\n", pattern="*.py")
+        self.stage("\u6771\u4eac.py", "x = 1\n")
+        output = self.git("commit", "-qm", "non-ascii")
+        self.assertIn("'\u6771\u4eac.py' -> '.'", output)
+        self.assertIn("\u6771\u4eac.py", self.git("-c", "core.quotepath=false", "log", "-1", "--name-only", "--format="))
+
+    def test_check_output_reaches_the_agent_unchanged(self):
+        encoding = locale.getencoding()
+        ansi = "ansi: caf\u00e9".encode(encoding, "replace")
+        runner = self.project_with_check("import sys\n"
+                                        f"sys.stdout.buffer.write(b'utf8: ' + {NON_ASCII!r}.encode() + b'\\n')\n"
+                                        f"sys.stdout.buffer.write({ansi!r} + b'\\n')\n"
+                                        "sys.exit(1)\n", name="proj-ascii")
+        (self.root / "data.txt").write_text("changed\n")
+        message = self.stop_event(runner)["systemMessage"]
+        self.assertIn(f"utf8: {NON_ASCII}\n", message)
+        self.assertIn(ansi.decode(encoding) + "\n", message)
+
     def test_learned_syntax(self):
         cmd = json.dumps([".", "src/search.py", sys.executable, "-m", "py_compile", "src/search.py"])
         self.cli("manual", "--dev", "--learn-python", answer=cmd + "\n\nyes\n")
@@ -511,7 +578,7 @@ class Installer(unittest.TestCase):
         with (project / ".git/hooks/pre-commit").open("a", newline="\n") as hook:
             hook.write(line + "\n")
         commit = subprocess.run(["git", "commit", "-qm", "first"], cwd=project, env=self.env, capture_output=True,
-                                text=True, encoding=CHILD_ENCODING)
+                                text=True, encoding="utf-8")
         self.assertEqual(commit.returncode, 0, commit.stdout + commit.stderr)
         self.assertIn("fuselier: staged Git check passed.", commit.stdout + commit.stderr)
 
@@ -550,6 +617,43 @@ class Installer(unittest.TestCase):
         self.assertTrue((project / ".git/hooks/pre-commit").is_file())
         self.assertFalse((project / ".git/fuselier-pre-commit").exists())
         self.assertIn("Stop", json.loads((self.home / ".claude" / "settings.json").read_text())["hooks"])
+
+    def apply_with_home(self, name, clients="claude"):
+        self.home = self.home.parent / name
+        self.home.mkdir()
+        self.env.update(HOME=str(self.home), USERPROFILE=str(self.home))
+        project = self.project(name=f"project for {len(name)}")
+        plan = self.tools("plan", "Balanced", str(project), clients)
+        return self.tools("apply", "Balanced", str(project), clients, self.digest(plan))
+
+    def test_completion_hook_allows_letters_and_refuses_shell_characters(self):
+        self.assertIn("Hook\tClaude Code: Added", self.apply_with_home("Jos\u00e9 \u6771\u4eac"))
+        command = json.loads((self.home / ".claude/settings.json").read_bytes())["hooks"]["Stop"][0]["hooks"][0]["command"]
+        self.assertIn("Jos\u00e9 \u6771\u4eac/.fuselier/", command)
+        sys.path.insert(0, str(self.source))
+        self.addCleanup(sys.path.remove, str(self.source))
+        import checks
+        for char in "\"$`\\'%!^&|<>();,=#@{}[]*?~\t\n\r\x00\x1b\x7f\x85\u00a0\u2028\u200e\u202e\ud800\u2018\u2019\u201a\u201b\u201c\u201d\u201e\u2013\u2014\u2015":
+            self.assertEqual(checks.shell_special(f"C:/Users/a{char}b/checks.py"), char)
+        if os.name == "nt":
+            output = self.apply_with_home("Tom & Jerry")
+            self.assertIn("contains '&', which a shell would interpret", output)
+            self.assertFalse((self.home / ".claude/settings.json").exists())
+
+    def test_settings_with_a_byte_order_mark_are_accepted(self):
+        for folder, name, text in ((".claude", "settings.json", '{"theme": "dark"}'), (".codex", "hooks.json", "{}"),
+                                   (".codex", "config.toml", 'model = "x"\n')):
+            (self.home / folder).mkdir(exist_ok=True)
+            (self.home / folder / name).write_bytes(b"\xef\xbb\xbf" + text.encode())
+        project = self.project()
+        plan = self.tools("plan", "Balanced", str(project), "claude,codex")
+        result = self.tools("apply", "Balanced", str(project), "claude,codex", self.digest(plan))
+        self.assertIn("Claude Code: Added", result)
+        self.assertIn("Codex CLI: Added", result)
+        settings = (self.home / ".claude/settings.json").read_bytes()
+        self.assertFalse(settings.startswith(b"\xef\xbb\xbf"))
+        self.assertEqual(json.loads(settings)["theme"], "dark")
+        self.assertFalse((self.home / ".codex/hooks.json").read_bytes().startswith(b"\xef\xbb\xbf"))
 
     def during_install(self, project, code, clients="-", level="Balanced"):
         driver = ("import subprocess, sys\n"
@@ -624,7 +728,7 @@ class Installer(unittest.TestCase):
         self.env["PATH"] = str(self.bin) + os.pathsep + self.env["PATH"]
         subprocess.run([sys.executable, "-I", "-S", str(self.source / "checks.py"), "manual", "--dev", "--format", "shfmt",
                         "src"], input="\nyes\n", cwd=project, env=self.env, check=True, capture_output=True, text=True,
-                       encoding=CHILD_ENCODING)
+                       encoding="utf-8")
         approval = next(self.home.glob(".fuselier/*/approved.json"))
         before = approval.read_bytes()
         result = self.during_install(project, f"open({str(shfmt)!r}, 'a').write('# changed\\n')")
@@ -659,7 +763,7 @@ class Installer(unittest.TestCase):
         def approve(project, answers, *args):
             subprocess.run([sys.executable, "-I", "-S", str(self.source / "checks.py"), "manual", "--dev", *args],
                            input=answers, cwd=project, env=self.env, check=True, capture_output=True, text=True,
-                           encoding=CHILD_ENCODING)
+                           encoding="utf-8")
             return next(self.home.glob(".fuselier/*/approved.json")).parent
 
         learner = self.project(name="learner")

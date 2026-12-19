@@ -681,11 +681,14 @@ def completion(client, path, state, remove, confirmed=False):
     handler = q.stop_handler(runner)
     entry = {"hooks": [handler]}
     if (not path.is_absolute() or ".." in path.parts or path.is_relative_to(Path.cwd())
-            or (WINDOWS and (not re.fullmatch("[a-zA-Z]:", path.drive)
-                             or re.search(r"[^a-zA-Z0-9 ._:/\"-]", handler["command"])))
+            or (WINDOWS and not re.fullmatch("[a-zA-Z]:", path.drive))
             or (sys.platform == "linux" and re.match(r"/mnt/[a-zA-Z]/", str(path)))
             or not handler["command"].isprintable()):
         q.fail("unsupported hook path. Review manually.")
+    for arg in q.hook_args(runner) if WINDOWS else ():
+        if char := q.shell_special(arg):
+            q.fail(f"{arg} contains {char!r}, which a shell would interpret. "
+                   "Use a Python and home folder without it for the completion hook.")
     marker = state / (client + "-" + q.digest(os.fsencode(str(path))) + ".hook")
     for item in (*path.parents, path, state.parent, state, marker):
         if item.exists() or item.is_symlink():
@@ -696,11 +699,11 @@ def completion(client, path, state, remove, confirmed=False):
         config = path.with_name("config.toml")
         if config.exists() or config.is_symlink():
             q.safe(config)
-            inline = tomllib.loads(config.read_text(encoding="utf-8")).get("hooks", {})
+            inline = tomllib.loads(config.read_text(encoding="utf-8-sig")).get("hooks", {})
             if not isinstance(inline, dict) or "Stop" in inline or state.name in str(inline):
                 q.fail(f"review inline hooks in {config} first.")
     before = path.read_bytes() if path.exists() else None
-    data = json.loads(before.decode("utf-8"), object_pairs_hook=unique_keys) if before is not None else {}
+    data = json.loads(before.decode("utf-8-sig"), object_pairs_hook=unique_keys) if before is not None else {}
     if before and json.loads(before, parse_float=str) != json.loads(json.dumps(data), parse_float=str):
         q.fail("cannot preserve numeric settings exactly. Review manually.")
     if not isinstance(data, dict) or not isinstance(data.get("hooks", {}), dict):
@@ -1193,6 +1196,7 @@ def onboarding():
 
 
 if __name__ == "__main__":
+    q.utf8_stdio()
     try:
         if os.getenv("FUSELIER_RUNNING") or os.getenv("QCODE_RUNNING"):
             q.fail("run the project tool wizard from the installer outside a check.")
