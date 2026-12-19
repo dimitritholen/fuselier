@@ -300,6 +300,8 @@ class Checks(unittest.TestCase):
         shells = [["sh", "-c"]]
         if os.name == "nt":
             shells = [["cmd.exe", "/d", "/c"], ["powershell.exe", "-NoProfile", "-Command"]]
+            shells += [[str(p / "bin/bash.exe"), "-c"] for p in Path(shutil.which("git")).parents
+                       if (p / "bin/bash.exe").is_file()][:1]
         client = self.root.parent / "client"
         client.mkdir()
         stub = client / "stub.py"

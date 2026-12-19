@@ -1068,6 +1068,8 @@ def start(client, dev):
             env.update(FUSELIER_PYTHON=args[0], FUSELIER_RUNNER=args[3])
             write(folder / "fuselier.cmd", b'@echo off\r\n"%FUSELIER_PYTHON%" -I -S "%FUSELIER_RUNNER%" session %*\r\n',
                   0o700, None)
+            write(folder / "fuselier", b'#!/bin/sh\nexec "$FUSELIER_PYTHON" -I -S "$FUSELIER_RUNNER" session "$@"\n',
+                  0o700, None)
         else:
             write(folder / "fuselier", ('#!/bin/sh\nexec ' + shlex.join(args) + ' session "$@"\n').encode(), 0o700, None)
         launch = [binary]
