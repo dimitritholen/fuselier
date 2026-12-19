@@ -734,6 +734,21 @@ class Installer(unittest.TestCase):
         self.assertIn("Updated. Restart and review host approval", review)
         self.assertEqual(self.codex_entry()[1], current)
 
+    @unittest.skipUnless(os.name == "nt", "Codex uses PowerShell for hooks on Windows")
+    def test_installer_summary_names_the_codex_hook_update(self):
+        python = self.spaced_python()
+        project = self.codex_setup(python, check=False)
+        self.previous_codex_entry()
+        for name in ("claude", "codex"):
+            self.stub(name, "exit 0\n")
+        self.env["PATH"] = os.pathsep.join([str(self.bin), str(Path(python).parent), self.env["PATH"]])
+        output = self.run_installer("\n\n", cwd=project)
+        summary = output[output.index("Review and confirm"):output.index("Continue? [Y/n]")]
+        self.assertRegex(summary, r"\.codex[\\/] +AGENTS\.md, hooks\.json \(updated completion hook\)\n")
+        self.assertRegex(summary, r"\.claude[\\/] +CLAUDE\.md, settings\.json \(completion hook\)\n")
+        self.assertIn("Codex CLI: Updated. Restart and review host approval", output)
+        self.assertIn("commandWindows", self.codex_handler())
+
     def test_codex_hook_without_a_space_is_unchanged(self):
         project = self.codex_setup(sys.executable, check=False)
         before = (self.home / ".codex/hooks.json").read_bytes()
