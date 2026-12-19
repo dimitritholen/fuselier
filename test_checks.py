@@ -658,21 +658,21 @@ class Installer(unittest.TestCase):
         subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True, capture_output=True)
         return str(venv / "Scripts" / "python.exe")
 
-    def codex_setup(self, python, check=True):
-        project = self.project()
+    def codex_setup(self, python, check=True, name="my project"):
+        project = self.project(name=name)
         self.stage(project, "say.py", "print('say.py ran')\nraise SystemExit(1)\n")
         plan = self.tools("plan", "Balanced", str(project), "claude,codex", python=python)
         self.assertIn("Codex CLI: Added", self.tools("apply", "Balanced", str(project), "claude,codex", self.digest(plan),
                                                      python=python))
         if check:
             self.enable_check(project, python)
+        (project / "notes.txt").write_text("edited\n")
         return project
 
     def enable_check(self, project, python):
-        subprocess.run([python, "-X", "utf8", "-I", "-S", str(self.source / "checks.py"), "enable", "--dev"], cwd=project,
+        return subprocess.run([python, "-X", "utf8", "-I", "-S", str(self.source / "checks.py"), "enable", "--dev"], cwd=project,
                        env=self.env, input=json.dumps([".", "*", python, "say.py"]) + "\n\nyes\n", text=True,
-                       capture_output=True, check=True)
-        (project / "notes.txt").write_text("edited\n")
+                       capture_output=True, check=True).stdout
 
     def codex_entry(self):
         return json.loads((self.home / ".codex/hooks.json").read_bytes())["hooks"]["Stop"]
@@ -748,6 +748,17 @@ class Installer(unittest.TestCase):
         self.assertRegex(summary, r"\.claude[\\/] +CLAUDE\.md, settings\.json \(completion hook\)\n")
         self.assertIn("Codex CLI: Updated. Restart and review host approval", output)
         self.assertIn("commandWindows", self.codex_handler())
+
+    def test_printed_codex_snippet_matches_the_registered_entry(self):
+        for number, python in enumerate([sys.executable, *([self.spaced_python()] if os.name == "nt" else [])]):
+            with self.subTest(python=python):
+                project = self.codex_setup(python, check=False, name=f"project {number}")
+                lines = self.enable_check(project, python).splitlines()
+                header = next(line for line in lines if line.startswith(("Codex (", "Claude Code or Codex (")))
+                printed = json.loads(lines[lines.index(header) + 1])["hooks"]["Stop"]
+                command = printed[0]["hooks"][0]["command"]
+                self.assertEqual(printed, [group for group in self.codex_entry() if group["hooks"][0]["command"] == command])
+                self.assertEqual(" " in python, "commandWindows" in printed[0]["hooks"][0])
 
     def test_codex_hook_without_a_space_is_unchanged(self):
         project = self.codex_setup(sys.executable, check=False)

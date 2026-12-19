@@ -682,7 +682,7 @@ def owned(entry):
 
 def hook_change(client, path, state, remove):
     runner = state / "checks.py"
-    entry = {"hooks": [q.stop_handler(runner, powershell=client == "codex")]}
+    entry = q.stop_entry(runner, client)
     previous = {"hooks": [q.stop_handler(runner)]}
     if (not path.is_absolute() or ".." in path.parts or path.is_relative_to(Path.cwd())
             or (WINDOWS and not re.fullmatch("[a-zA-Z]:", path.drive))

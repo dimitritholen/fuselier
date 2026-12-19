@@ -713,10 +713,16 @@ def stop_handler(runner, powershell=False):
     return handler
 
 
+def stop_entry(runner, client):
+    return {"hooks": [stop_handler(runner, powershell=client == "codex")]}
+
+
 def instructions(runner, extension):
     handler = stop_handler(runner)
-    print("Claude Code or Codex (one entry per runner in hooks.Stop):")
-    print(json.dumps({"hooks": {"Stop": [{"hooks": [handler]}]}}))
+    claude, codex = stop_entry(runner, "claude"), stop_entry(runner, "codex")
+    for name, entry in [("Claude Code or Codex", claude)] if claude == codex else [("Claude Code", claude), ("Codex", codex)]:
+        print(f"{name} (one entry per runner in hooks.Stop):")
+        print(json.dumps({"hooks": {"Stop": [entry]}}))
     print("Antigravity (one named hook per runner):")
     print(json.dumps({"fuselier-" + runner.parent.name[:12]: {"Stop": [handler]}}))
     print(f'Pi: pi -e "{extension}"')
