@@ -704,16 +704,25 @@ def hook_args(runner):
     return [Path(sys.executable).as_posix(), "-I", "-S", runner.as_posix(), "stop"]
 
 
-def stop_handler(runner):
+def stop_handler(runner, powershell=False):
     args = hook_args(runner)
     command = subprocess.list2cmdline(args) if os.name == "nt" else shlex.join(args)
-    return {"type": "command", "command": command, "timeout": 120}
+    handler = {"type": "command", "command": command, "timeout": 120}
+    if powershell and os.name == "nt" and command.startswith('"'):
+        handler["commandWindows"] = "& " + command
+    return handler
+
+
+def stop_entry(runner, client):
+    return {"hooks": [stop_handler(runner, powershell=client == "codex")]}
 
 
 def instructions(runner, extension):
     handler = stop_handler(runner)
-    print("Claude Code or Codex (one entry per runner in hooks.Stop):")
-    print(json.dumps({"hooks": {"Stop": [{"hooks": [handler]}]}}))
+    claude, codex = stop_entry(runner, "claude"), stop_entry(runner, "codex")
+    for name, entry in [("Claude Code or Codex", claude)] if claude == codex else [("Claude Code", claude), ("Codex", codex)]:
+        print(f"{name} (one entry per runner in hooks.Stop):")
+        print(json.dumps({"hooks": {"Stop": [entry]}}))
     print("Antigravity (one named hook per runner):")
     print(json.dumps({"fuselier-" + runner.parent.name[:12]: {"Stop": [handler]}}))
     print(f'Pi: pi -e "{extension}"')
@@ -1065,8 +1074,15 @@ def start(client, dev):
         env = dict(os.environ, FUSELIER_SESSION=folder.name, PATH=tmp + os.pathsep + os.environ["PATH"])
         args = [sys.executable, "-I", "-S", str(Path(__file__).resolve())]
         if os.name == "nt":
-            command = " ".join('"' + arg.replace("%", "%%") + '"' for arg in args)
-            write(folder / "fuselier.cmd", ("@echo off\r\n" + command + " session %*\r\n").encode(), 0o700, None)
+            env.update(FUSELIER_PYTHON=args[0], FUSELIER_RUNNER=args[3])
+            missing = b"fuselier: this session lost FUSELIER_PYTHON or FUSELIER_RUNNER. Start it again with checks.py start."
+            write(folder / "fuselier.cmd", b'@echo off\r\nif "%FUSELIER_PYTHON%"=="" goto missing\r\n'
+                  b'if "%FUSELIER_RUNNER%"=="" goto missing\r\ngoto run\r\n'
+                  b':missing\r\necho ' + missing + b' 1>&2\r\nexit /b 1\r\n'
+                  b':run\r\n"%FUSELIER_PYTHON%" -I -S "%FUSELIER_RUNNER%" session %*\r\n', 0o700, None)
+            write(folder / "fuselier", b'#!/bin/sh\nif [ -z "${FUSELIER_PYTHON-}" ] || [ -z "${FUSELIER_RUNNER-}" ]; then\n'
+                  b"    echo '" + missing + b"' >&2\n    exit 1\nfi\n"
+                  b'exec "$FUSELIER_PYTHON" -I -S "$FUSELIER_RUNNER" session "$@"\n', 0o700, None)
         else:
             write(folder / "fuselier", ('#!/bin/sh\nexec ' + shlex.join(args) + ' session "$@"\n').encode(), 0o700, None)
         launch = [binary]

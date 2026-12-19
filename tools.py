@@ -676,14 +676,18 @@ def unique_keys(pairs):
     return result
 
 
-def completion(client, path, state, remove, confirmed=False):
+def owned(entry):
+    return q.digest(json.dumps(entry, sort_keys=True).encode()).encode()
+
+
+def hook_change(client, path, state, remove):
     runner = state / "checks.py"
-    handler = q.stop_handler(runner)
-    entry = {"hooks": [handler]}
+    entry = q.stop_entry(runner, client)
+    previous = {"hooks": [q.stop_handler(runner)]}
     if (not path.is_absolute() or ".." in path.parts or path.is_relative_to(Path.cwd())
             or (WINDOWS and not re.fullmatch("[a-zA-Z]:", path.drive))
             or (sys.platform == "linux" and re.match(r"/mnt/[a-zA-Z]/", str(path)))
-            or not handler["command"].isprintable()):
+            or not all(str(value).isprintable() for value in entry["hooks"][0].values())):
         q.fail("unsupported hook path. Review manually.")
     for arg in q.hook_args(runner) if WINDOWS else ():
         if char := q.shell_special(arg):
@@ -724,24 +728,54 @@ def completion(client, path, state, remove, confirmed=False):
     if len(matches) > 1:
         q.fail("multiple entries for this runner. Review manually.")
     if remove:
-        if not receipt:
-            return "Skipped. No managed entry"
-        if not matches or receipt != q.digest(json.dumps(matches[0], sort_keys=True).encode()).encode():
+        if receipt and (not matches or receipt != owned(matches[0])):
             q.fail("managed entry changed or missing. Review manually.")
-        entry = matches[0]
-        groups.remove(entry)
+        status = "remove" if receipt else "absent"
+    elif matches == [entry]:
+        status = "present"
+    elif entry != previous and matches == [previous] and receipt == owned(previous) == owned(matches[0]):
+        status = "update"
+    elif matches or receipt:
+        q.fail("conflicting entry or receipt. Review manually.")
     else:
-        if matches == [entry]:
-            return "Already present. Review host approval"
-        if matches or receipt:
-            q.fail("conflicting entry or receipt. Review manually.")
+        status = "add"
+    return dict(status=status, before=before, data=data, groups=groups, matches=matches, receipt=receipt,
+                marker=marker, entry=entry)
+
+
+def hook_status(client, path, state):
+    try:
+        return hook_change(client, path, state, False)["status"]
+    except SystemExit as error:
+        return f"error: {error}"
+
+
+def completion(client, path, state, remove, confirmed=False, expect=None):
+    change = hook_change(client, path, state, remove)
+    status, groups, matches, receipt, marker = (change[key] for key in ("status", "groups", "matches", "receipt", "marker"))
+    if expect is not None and status != expect:
+        q.fail("the completion hook changed after the summary. Nothing written. Rerun the installer.")
+    if status == "absent":
+        return "Skipped. No managed entry"
+    if status == "present":
+        return "Already present. Review host approval"
+    entry = matches[0] if remove else change["entry"]
+    if remove:
+        groups.remove(entry)
+    elif status == "update":
+        groups[groups.index(matches[0])] = entry
+    else:
         groups.append(entry)
-    updated = (json.dumps(data, indent=2, allow_nan=False) + "\n").encode()
+    updated = (json.dumps(change["data"], indent=2, allow_nan=False) + "\n").encode()
+    verb = {"remove": "Remove", "update": "Update", "add": "Add"}[status]
     if not confirmed:
-        screen.frame("Completion hook", 8)
-        print("Remove" if remove else "Add", "one completion hook in", path)
-        print(entry["hooks"][0]["command"], "(120 second timeout)")
-        print("Remove" if remove else "Record", "ownership at", marker)
+        handler = entry["hooks"][0]
+        screen.frame("Completion hook", 9 if status == "update" else 8)
+        print(verb, "one completion hook in", path)
+        print(handler["command"], "(120 second timeout)")
+        if status == "update":
+            print("Adds a PowerShell form for Codex on Windows:", handler["commandWindows"])
+        print("Remove" if remove else "Update" if status == "update" else "Record", "ownership at", marker)
         print()
         q.note("Settings will be reformatted. Other entries stay in place.")
         print()
@@ -753,14 +787,14 @@ def completion(client, path, state, remove, confirmed=False):
             q.safe(item)
     if (marker.read_bytes() if marker.exists() else None) != receipt:
         q.fail("ownership changed during review.")
-    q.write(path, updated, 0o600, before)
+    q.write(path, updated, 0o600, change["before"])
     if remove:
         if marker.read_bytes() != receipt:
             q.fail(f"hook removed but receipt changed at {marker}.")
         marker.unlink()
         return "Removed"
-    q.write(marker, q.digest(json.dumps(entry, sort_keys=True).encode()).encode(), 0o600, None)
-    return "Added. Restart and review host approval"
+    q.write(marker, owned(entry), 0o600, receipt)
+    return "Updated. Restart and review host approval" if status == "update" else "Added. Restart and review host approval"
 
 
 def options(title, labels, notes=()):
@@ -941,7 +975,9 @@ def default_plan(level, folder, clients):
             rows.append(("Writes", (launcher.relative_to(root).as_posix() if launcher.is_relative_to(root)
                                     else short(launcher, len(str(launcher))))
                          + (" (commit hook)" if commit else " (on-demand launcher)")))
-            rows.extend(("Writes", f"{short(path, len(str(path)))} ({name} completion hook)") for _, name, path in hooks)
+            statuses = [hook_status(client, path, state) for client, _, path in hooks]
+            rows.extend(("Writes", f"{short(path, len(str(path)))} ({'updated ' if status == 'update' else ''}{name} "
+                                   "completion hook)") for (_, name, path), status in zip(hooks, statuses))
             if not checks:
                 notes.append("Add a check later: rerun the installer and choose Customize.")
             if old:
@@ -965,7 +1001,7 @@ def default_plan(level, folder, clients):
                           "Continue only for a project you trust.")
             else:
                 notes.append("Checks run only when you or your agent call them.")
-            setup.update(state=state, tools=tools, hooks=hooks, commit=commit, dev=dev, checks=checks, bins=bins,
+            setup.update(state=state, tools=tools, hooks=list(zip(hooks, statuses)), commit=commit, dev=dev, checks=checks, bins=bins,
                          files=files, launcher=launcher, previous=target if target and target != launcher else None,
                          options=options, automatic=automatic, effective=effective,
                          approval=q.digest(old_data) if old_data else None, formatters=(old.get("formatters") or {}) if old else {})
@@ -1045,13 +1081,13 @@ def apply_plan(level, folder, clients, digest):
               else "while you work" if result["dev"] else "on demand")
     print(f"row\tChecks\t{len(result['checks'])} approved, {timing}", flush=True)
     hooked = []
-    for client, name, path in setup["hooks"]:
+    for (client, name, path), status in setup["hooks"]:
         try:
-            outcome = completion(client, path, setup["state"], False, confirmed=True)
+            outcome = completion(client, path, setup["state"], False, confirmed=True, expect=status)
         except SystemExit as error:
             outcome = f"Skipped. {str(error).removeprefix('fuselier: ')}"
         print(f"row\tHook\t{name}: {outcome}", flush=True)
-        if outcome.startswith(("Added", "Already present")):
+        if outcome.startswith(("Added", "Updated", "Already present")):
             hooked.append(name)
         else:
             print(f"todo\tclient\t{name}\t{outcome.removeprefix('Skipped. ')}", flush=True)

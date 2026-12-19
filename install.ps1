@@ -645,7 +645,7 @@ function Write-FuselierWrites($Writes, [bool]$Receipts) {
         $group = @($Writes | Where-Object { $_.Folder -ceq $write.Folder })
         $names = ($group | ForEach-Object {
             $what = $_.What
-            if ($group.Count -gt 1 -and $what -clike '* completion hook') { $what = 'completion hook' }
+            if ($group.Count -gt 1 -and $what -clike '* completion hook') { $what = if ($what -clike 'updated *') { 'updated completion hook' } else { 'completion hook' } }
             if ($what) { "$($_.Name) ($what)" } else { $_.Name }
         }) -join ', '
         Write-FuselierFact 'Writes' "$($write.Folder.PadRight($column))  $names"

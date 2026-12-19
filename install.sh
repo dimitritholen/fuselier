@@ -828,7 +828,7 @@ EOF
         while IFS='	' read -r other name what; do
             [ "$other" = "$folder" ] || continue
             what=${what%)}
-            case $count:$what in 1:*) ;; *' completion hook') what='completion hook' ;; esac
+            case $count:$what in 1:*) ;; 'updated '*' completion hook') what='updated completion hook' ;; *' completion hook') what='completion hook' ;; esac
             names=${names:+$names, }$name${what:+ ($what)}
         done <<EOF
 $writes
