@@ -19,6 +19,19 @@ ANSI_PIPE = ("import runpy, sys\n"
              "runpy.run_path(sys.argv[0], run_name='__main__')\n")
 STUB_CHECKS = """for shell in shells:
     subprocess.run([*shell, 'fuselier strict'])
+def code(shell, command):
+    if 'powershell' in shell[0].lower() or 'pwsh' in shell[0].lower():
+        command += '; exit $LASTEXITCODE'
+    return subprocess.run([*shell, command], capture_output=True).returncode
+level = os.path.join(os.path.expanduser('~'), '.fuselier', 'level')
+for shell in shells:
+    print('code ok', shell[0], code(shell, 'fuselier status'), flush=True)
+    print('code flag', shell[0], code(shell, 'fuselier --no-such-flag'), flush=True)
+with open(level, 'w') as stream:
+    stream.write('Bogus')
+for shell in shells:
+    print('code fail', shell[0], code(shell, 'fuselier status'), flush=True)
+os.remove(level)
 if os.name == 'nt':
     folder = os.environ['PATH'].split(os.pathsep)[0]
     data = [open(os.path.join(folder, name), 'rb').read() for name in ('fuselier', 'fuselier.cmd')]
@@ -315,6 +328,7 @@ class Checks(unittest.TestCase):
         shells = [["sh", "-c"]]
         if os.name == "nt":
             shells = [["cmd.exe", "/d", "/c"], ["powershell.exe", "-NoProfile", "-Command"]]
+            shells += [[pwsh, "-NoProfile", "-Command"] for pwsh in filter(None, [shutil.which("pwsh")])]
             shells += [[str(p / "bin/bash.exe"), "-c"] for p in Path(shutil.which("git")).parents
                        if (p / "bin/bash.exe").is_file()][:1]
         client = self.root.parent / "client"
@@ -333,6 +347,10 @@ class Checks(unittest.TestCase):
                "sys.argv = sys.argv[1:]\nrunpy.run_path(sys.argv[0], run_name='__main__')\n")
         output = self.call(sys.executable, "-I", "-S", "-c", tty, runner, "start", "claude")
         self.assertEqual(output.count("Strict (session)"), len(shells), output)
+        codes = [line.split(" ", 2) for line in output.splitlines() if line.startswith("code ")]
+        self.assertEqual(len(codes), 3 * len(shells), output)
+        for _, label, rest in codes:
+            self.assertEqual(int(rest.rsplit(" ", 1)[1]), {"ok": 0, "flag": 2, "fail": 1}[label], rest)
         if os.name == "nt":
             self.assertIn("launchers ascii True", output)
             missing = [line for line in output.splitlines() if line.startswith("missing ")]

@@ -1077,9 +1077,9 @@ def start(client, dev):
             env.update(FUSELIER_PYTHON=args[0], FUSELIER_RUNNER=args[3])
             missing = b"fuselier: this session lost FUSELIER_PYTHON or FUSELIER_RUNNER. Start it again with checks.py start."
             write(folder / "fuselier.cmd", b'@echo off\r\nif "%FUSELIER_PYTHON%"=="" goto missing\r\n'
-                  b'if "%FUSELIER_RUNNER%"=="" goto missing\r\n'
-                  b'"%FUSELIER_PYTHON%" -I -S "%FUSELIER_RUNNER%" session %*\r\nexit /b\r\n'
-                  b':missing\r\necho ' + missing + b' 1>&2\r\nexit /b 1\r\n', 0o700, None)
+                  b'if "%FUSELIER_RUNNER%"=="" goto missing\r\ngoto run\r\n'
+                  b':missing\r\necho ' + missing + b' 1>&2\r\nexit /b 1\r\n'
+                  b':run\r\n"%FUSELIER_PYTHON%" -I -S "%FUSELIER_RUNNER%" session %*\r\n', 0o700, None)
             write(folder / "fuselier", b'#!/bin/sh\nif [ -z "${FUSELIER_PYTHON-}" ] || [ -z "${FUSELIER_RUNNER-}" ]; then\n'
                   b"    echo '" + missing + b"' >&2\n    exit 1\nfi\n"
                   b'exec "$FUSELIER_PYTHON" -I -S "$FUSELIER_RUNNER" session "$@"\n', 0o700, None)
