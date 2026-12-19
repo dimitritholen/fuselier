@@ -20,6 +20,7 @@ removes=
 fresh=
 e=$(printf '\033')
 off= dim= bold= n= g= o= r= bar= pad=
+split= art= logo_small= last_label= problem=
 
 ui_size() {
     size=$(stty size 2>/dev/null) || return 1
@@ -95,7 +96,7 @@ ui_put() {
     room=$((width - ${#indent}))
     line=
     set -f
-    if [ -n "${split-}" ]; then IFS=$split; fi
+    if [ -n "$split" ]; then IFS=$split; fi
     for word in $2; do
         if [ "${#word}" -gt "$room" ]; then
             case $word in "$HOME"/*) word="~${word#"$HOME"}" ;; esac
@@ -117,7 +118,7 @@ ui_put() {
             line=${line:+$line }$word
         fi
     done
-    if [ -n "${split-}" ]; then unset IFS; fi
+    if [ -n "$split" ]; then unset IFS; fi
     set +f
     ui_out "$1" "$indent$line"
 }
@@ -691,9 +692,9 @@ short() {
 
 qcode_removals() {
     gone=
-    if [ -f "$rules.qcode" ]; then gone="$(short "$rules").qcode"; fi
+    if [ -f "$rules.qcode" ] && [ -f "$rules" ]; then gone="$(short "$rules").qcode"; fi
     for skill in correct verify; do
-        if [ -f "$skills/qcode-$skill/SKILL.md.qcode" ]; then gone="${gone:+$gone$tab}$(short "$skills")/qcode-$skill/SKILL.md and SKILL.md.qcode"; fi
+        if [ -f "$skills/qcode-$skill/SKILL.md.qcode" ] && [ -f "$skills/qcode-$skill/SKILL.md" ]; then gone="${gone:+$gone$tab}$(short "$skills")/qcode-$skill/SKILL.md and SKILL.md.qcode"; fi
     done
     if [ -n "$gone" ]; then removes="$removes$1$tab$gone$newline"; fi
 }

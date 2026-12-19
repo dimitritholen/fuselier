@@ -574,9 +574,9 @@ function ConvertTo-FuselierShort([string]$Path) {
 function Get-FuselierRemovals($Target, [string]$Label) {
     $skills = Split-Path (Split-Path $Target.Paths[1])
     $gone = @()
-    if ([IO.File]::Exists("$($Target.Paths[0]).qcode")) { $gone += "$(ConvertTo-FuselierShort $Target.Paths[0]).qcode" }
+    if ([IO.File]::Exists("$($Target.Paths[0]).qcode") -and [IO.File]::Exists($Target.Paths[0])) { $gone += "$(ConvertTo-FuselierShort $Target.Paths[0]).qcode" }
     foreach ($skill in 'correct', 'verify') {
-        if ([IO.File]::Exists("$skills\qcode-$skill\SKILL.md.qcode")) { $gone += "$(ConvertTo-FuselierShort $skills)\qcode-$skill\SKILL.md and SKILL.md.qcode" }
+        if ([IO.File]::Exists("$skills\qcode-$skill\SKILL.md.qcode") -and [IO.File]::Exists("$skills\qcode-$skill\SKILL.md")) { $gone += "$(ConvertTo-FuselierShort $skills)\qcode-$skill\SKILL.md and SKILL.md.qcode" }
     }
     if ($gone) { (@($Label) + $gone) -join "`t" }
 }

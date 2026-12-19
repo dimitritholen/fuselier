@@ -11,7 +11,7 @@ import sys
 import tempfile
 import unittest
 
-CHILD_ENCODING = "utf-8" if sys.version_info >= (3, 15) else locale.getencoding()
+CHILD_ENCODING = locale.getencoding() if os.name == "nt" and sys.version_info < (3, 15) else None
 
 
 class Checks(unittest.TestCase):
@@ -992,31 +992,48 @@ class Installer(unittest.TestCase):
         self.assertEqual([path for path in gone if path.exists()], [])
         self.assertIn("<!-- fuselier:start -->", (root / "CLAUDE.md").read_text(encoding="utf-8"))
 
-    def test_qcode_files_restored_at_confirm_are_not_removed(self):
+    def test_qcode_files_changed_at_confirm_are_not_removed(self):
         aside = self.home.parent / "aside"
         customize = [(b"q cancel", None, b"1\n\n"), (b"Type yes to apply: ", None, b"yes\n")]
         default = [(b"(Enter keeps Balanced): ", None, b"\n"), (b"(Enter for none): ", None, b"1\n"),
                    (b"Project folder: ", None, b"\n"), (b"Continue? [Y/n] ", None, b"\n")]
         for args, steps, refusal in ((("--customize",), customize, "Old QCode files changed after the review."),
                                      ((), default, "Agent guidance files changed after the summary.")):
-            with self.subTest(args=args):
-                shutil.rmtree(self.home)
-                self.home.mkdir()
-                verify = self.qcode_profile()[0] / "skills" / "qcode-verify"
-                shutil.move(verify, aside)
-                restored = {}
+            for change in ("restore skill and receipt", "remove skill only"):
+                with self.subTest(args=args, change=change):
+                    shutil.rmtree(self.home)
+                    self.home.mkdir()
+                    verify = self.qcode_profile()[0] / "skills" / "qcode-verify"
+                    if change.startswith("restore"):
+                        shutil.move(verify, aside)
+                    changed = {}
 
-                def restore():
-                    shutil.move(aside, verify)
-                    restored.update(self.snapshot(self.home))
+                    def act():
+                        if change.startswith("restore"):
+                            shutil.move(aside, verify)
+                        else:
+                            (verify / "SKILL.md").unlink()
+                        changed.update(self.snapshot(self.home))
 
-                steps = [(marker, restore if marker == steps[-1][0] else None, answer) for marker, _, answer in steps]
-                code, output = self.converse(steps, self.home, *args)
-                self.assertIn("Removes the old QCode skills and receipts for Claude Code", output)
-                self.assertNotIn("qcode-verify", output[:output.index(steps[-1][0].decode())])
-                self.assertNotEqual(code, 0, output)
-                self.assertIn(refusal + " Nothing written.", self.unwrapped(output))
-                self.assertEqual(self.snapshot(self.home), restored)
+                    run = [(marker, act if marker == steps[-1][0] else None, answer) for marker, _, answer in steps]
+                    code, output = self.converse(run, self.home, *args)
+                    review = output[:output.index(steps[-1][0].decode())]
+                    self.assertIn("Removes the old QCode skills and receipts for Claude Code", review)
+                    self.assertEqual("qcode-verify" in review, not change.startswith("restore"))
+                    self.assertNotEqual(code, 0, output)
+                    self.assertIn(refusal + " Nothing written.", self.unwrapped(output))
+                    self.assertEqual(self.snapshot(self.home), changed)
+
+    @unittest.skipIf(os.name == "nt", "needs a POSIX pseudo-terminal")
+    def test_inherited_split_does_not_change_wrapped_paths(self):
+        name = "a-very-long-name-of-a-project-folder-that-does-not-exist"
+        output, exit_code, _ = self.terminal(
+            ["sh", str(self.source / "install.sh")],
+            [(b"(Enter keeps Balanced): ", b"\r"), (b"(Enter for none): ", b"1\r"),
+             (b"Project folder: ", f"{self.home / name}\r".encode()), (b"Project folder: ", b"\r"),
+             (b"Continue? [Y/n] ", b"n\r")], rows=24, cols=80, NO_COLOR="1", split="-")
+        self.assertEqual(exit_code, 0, output)
+        self.assertIn(f"{name}.", output)
 
     @unittest.skipIf(os.name == "nt", "needs a POSIX pseudo-terminal")
     def test_wrapped_removal_note_keeps_paths_whole(self):
