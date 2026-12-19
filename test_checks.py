@@ -292,6 +292,31 @@ class Checks(unittest.TestCase):
         self.cli("disable")
         self.assertFalse(runner.with_name("fuselier.ts").exists())
 
+    def test_session_launcher_with_a_non_ascii_home(self):
+        home = self.root.parent / "Jos\u00e9 \u0394 \u6771\u4eac"
+        home.mkdir()
+        runner = home / "checks.py"
+        runner.write_bytes(self.tool.read_bytes())
+        shells = [["sh", "-c"]]
+        if os.name == "nt":
+            shells = [["cmd.exe", "/d", "/c"], ["powershell.exe", "-NoProfile", "-Command"]]
+        client = self.root.parent / "client"
+        client.mkdir()
+        stub = client / "stub.py"
+        stub.write_text(f"import subprocess\nfor shell in {shells!r}:\n"
+                        "    subprocess.run([*shell, 'fuselier strict'])\n", encoding="utf-8")
+        if os.name == "nt":
+            (client / "claude.cmd").write_text(f'@"{sys.executable}" -I -S "{stub}"\r\n', encoding="mbcs")
+        else:
+            (client / "claude").write_text(f"#!{sys.executable} -I\n" + stub.read_text(encoding="utf-8"),
+                                           encoding="utf-8")
+            (client / "claude").chmod(0o700)
+        self.env.update(HOME=str(home), USERPROFILE=str(home), PATH=str(client) + os.pathsep + self.env["PATH"])
+        tty = ("import runpy, sys\nsys.stdin.isatty = sys.stdout.isatty = lambda: True\n"
+               "sys.argv = sys.argv[1:]\nrunpy.run_path(sys.argv[0], run_name='__main__')\n")
+        output = self.call(sys.executable, "-I", "-S", "-c", tty, runner, "start", "claude")
+        self.assertEqual(output.count("Strict (session)"), len(shells), output)
+
     def test_levels(self):
         self.stage("bad.py", "raise SystemExit(4)")
         cmd = json.dumps([".", "*.py", sys.executable, "bad.py"])

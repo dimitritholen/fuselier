@@ -1065,8 +1065,9 @@ def start(client, dev):
         env = dict(os.environ, FUSELIER_SESSION=folder.name, PATH=tmp + os.pathsep + os.environ["PATH"])
         args = [sys.executable, "-I", "-S", str(Path(__file__).resolve())]
         if os.name == "nt":
-            command = " ".join('"' + arg.replace("%", "%%") + '"' for arg in args)
-            write(folder / "fuselier.cmd", ("@echo off\r\n" + command + " session %*\r\n").encode(), 0o700, None)
+            env.update(FUSELIER_PYTHON=args[0], FUSELIER_RUNNER=args[3])
+            write(folder / "fuselier.cmd", b'@echo off\r\n"%FUSELIER_PYTHON%" -I -S "%FUSELIER_RUNNER%" session %*\r\n',
+                  0o700, None)
         else:
             write(folder / "fuselier", ('#!/bin/sh\nexec ' + shlex.join(args) + ' session "$@"\n').encode(), 0o700, None)
         launch = [binary]
