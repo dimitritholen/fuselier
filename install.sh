@@ -1382,7 +1382,9 @@ fuselier_download() {
         stop 'fuselier asks its questions in a terminal, and none is available here. Run the command in a terminal window.'
     fi
     if command -v curl >/dev/null 2>&1; then fetch='curl -fsSL --proto =https --tlsv1.2 -o'
-    elif command -v wget >/dev/null 2>&1; then fetch='wget -q -O'
+    elif command -v wget >/dev/null 2>&1; then
+        fetch='wget -q -O'
+        if wget --help 2>&1 | grep -q -e --no-hsts; then fetch='wget -q --no-hsts -O'; fi
     else stop 'fuselier needs curl or wget to download. Install one of them, or clone the repository and run install.sh.'
     fi
     command -v tar >/dev/null 2>&1 || stop 'fuselier needs tar to unpack the download. Install it and run the command again.'

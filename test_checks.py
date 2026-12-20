@@ -613,8 +613,10 @@ class Installer(unittest.TestCase):
         with tarfile.open(archive, "w:gz") as bundle:
             bundle.add(self.source, arcname="fuselier-main")
         log = self.home.parent / "fetch.log"
+        hsts = ('[ "$1" = --help ] && { echo "  --no-hsts  disable HSTS"; exit 0; }\n'
+                'case " $* " in *" --no-hsts "*) ;; *) : > "$HOME/.wget-hsts" ;; esac\n')
         for name in tools:
-            self.stub(name, f'printf "%s\\n" "$*" >> {shlex.quote(str(log))}\n'
+            self.stub(name, (hsts if name == "wget" else "") + f'printf "%s\\n" "$*" >> {shlex.quote(str(log))}\n'
                             'while [ "$#" -gt 1 ]; do case $1 in -o|-O) out=$2 ;; esac; shift; done\n'
                             f'cp {shlex.quote(str(archive))} "$out"\n')
         self.tmp = self.home.parent / "tmp"
@@ -663,6 +665,18 @@ class Installer(unittest.TestCase):
             else:
                 self.assertIn("Claude Code is up to date", output)
                 self.assertEqual(rules, first)
+
+    @unittest.skipIf(os.name == "nt", "needs a POSIX pseudo-terminal")
+    def test_one_liner_with_wget_keeps_the_home_folder_unchanged(self):
+        log = self.offline_download("wget")
+        path = self.sandbox(tools=(*self.SHELL, "tar", "gzip", "cp"))
+        output, code, _ = self.terminal(self.one_liner(), [(b"(Enter keeps Balanced): ", b"\x04")], NO_COLOR="1",
+                                        PATH=path, TMPDIR=str(self.tmp))
+        self.assertEqual(code, 0, output)
+        self.assertIn("Cancelled. Nothing changed.", output)
+        self.assertIn("--no-hsts", log.read_text())
+        self.assertEqual(self.home_entries(), [])
+        self.assertEqual(list(self.tmp.iterdir()), [])
 
     @unittest.skipIf(os.name == "nt", "POSIX one-liner")
     def test_one_liner_without_a_terminal_changes_nothing(self):
