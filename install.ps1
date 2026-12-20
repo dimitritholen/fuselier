@@ -15,7 +15,7 @@ if ($PSCommandPath -notlike '*\install.ps1') {
         $archive = "$repo/archive/refs/heads/$ref.zip"
         $tmp = Join-Path ([IO.Path]::GetTempPath()) "fuselier-$([Guid]::NewGuid().ToString('N').Substring(0, 12))"
         $protocols = [Net.ServicePointManager]::SecurityProtocol
-        $marker = $env:FUSELIER_ARCHIVE_REF
+        $marker = $env:FUSELIER_ARCHIVE_REF, $env:FUSELIER_ARCHIVE_START
         try {
             [void][IO.Directory]::CreateDirectory($tmp)
             Write-Host "Downloading fuselier ($ref) from $repo"
@@ -31,9 +31,10 @@ if ($PSCommandPath -notlike '*\install.ps1') {
                 Write-Host 'The download is incomplete.'; Write-Host 'Nothing changed.'; return
             }
             $env:FUSELIER_ARCHIVE_REF = $ref
+            $env:FUSELIER_ARCHIVE_START = if ($PWD.Provider.Name -eq 'FileSystem') { $PWD.ProviderPath }
             & $shell -NoProfile -ExecutionPolicy Bypass -File "$($dir.FullName)\install.ps1" @args
         } finally {
-            $env:FUSELIER_ARCHIVE_REF = $marker
+            $env:FUSELIER_ARCHIVE_REF, $env:FUSELIER_ARCHIVE_START = $marker
             [Net.ServicePointManager]::SecurityProtocol = $protocols
             Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
         }
@@ -54,7 +55,8 @@ $declined = $false
 $esc = [char]27
 $off = "$esc[0m"
 $downloaded = $env:FUSELIER_ARCHIVE_REF
-$env:FUSELIER_ARCHIVE_REF = $null
+if ($downloaded -and $env:FUSELIER_ARCHIVE_START) { Set-Location -LiteralPath $env:FUSELIER_ARCHIVE_START }
+$env:FUSELIER_ARCHIVE_REF = $env:FUSELIER_ARCHIVE_START = $null
 
 function Update-FuselierSize {
     $script:cols = [Console]::WindowWidth

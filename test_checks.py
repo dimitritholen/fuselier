@@ -756,6 +756,15 @@ class Installer(unittest.TestCase):
                 self.assertEqual(list(self.tmp.iterdir()), [])
                 self.assertEqual(self.home_entries(), [])
 
+    @unittest.skipUnless(os.name == "nt", "PowerShell one-liner")
+    def test_downloaded_copy_starts_in_the_folder_it_was_given(self):
+        project = self.project(name="Team [1] project")
+        self.env.update(FUSELIER_ARCHIVE_REF="main", FUSELIER_ARCHIVE_START=str(project))
+        output = self.run_installer("\n1\nn\n")
+        self.assertNotIn("Project folder: ", output)
+        self.assertIn("Team [1] project", output)
+        self.assertIn("Cancelled. Nothing changed.", output)
+
     def test_downloaded_copy_prints_the_one_liner(self):
         self.env["FUSELIER_ARCHIVE_REF"] = "main"
         output = self.run_installer("\n1\n\n\n\n")
