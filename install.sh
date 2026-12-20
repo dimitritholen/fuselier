@@ -1,6 +1,8 @@
 #!/bin/sh
+{
 set -eu
 
+fuselier_install() {
 fail() {
     printf '%s\n' "$*" >&2
     exit 1
@@ -299,7 +301,8 @@ ask() {
 
 action=Install
 customize=
-unset CDPATH
+downloaded=${FUSELIER_ARCHIVE_REF-}
+unset CDPATH FUSELIER_ARCHIVE_REF
 start_dir=$(pwd -P)
 source_dir=$(cd -P "$(dirname "$0")" && pwd)
 
@@ -377,10 +380,14 @@ setup_tools() (
     exec "$python" -I -S -B "$source_dir/tools.py" "$project"
 )
 
-if [ "${1-}" = --tools ] && [ "$#" -eq 2 ]; then setup_tools "$2"; exit; fi
+if [ "${1-}" = --tools ] && [ "$#" -eq 2 ]; then
+    [ -z "$downloaded" ] || fail '--tools needs a fuselier clone. Clone the repository and run sh install.sh --tools from it.'
+    setup_tools "$2"; exit
+fi
 if [ "${1-}" = --uninstall ]; then action=Uninstall; shift; fi
 if [ "$action" = Install ] && [ "${1-}" = --customize ]; then customize=1; shift; fi
-[ "$#" -eq 0 ] || fail 'Global setup takes --customize or no arguments. Run sh install.sh or sh uninstall.sh.'
+if [ -n "$downloaded" ]; then [ "$#" -eq 0 ] || fail 'Global setup takes --customize, --uninstall or no arguments.'
+else [ "$#" -eq 0 ] || fail 'Global setup takes --customize or no arguments. Run sh install.sh or sh uninstall.sh.'; fi
 : "${HOME:?Set HOME to your user home directory}"
 ui_setup
 if [ -n "$styled" ]; then
@@ -504,8 +511,11 @@ read_source() {
 release=$(sed -n 's/^## fuselier coding rules (v\([0-9]*\))$/\1/p' "$source_dir/AGENTS.md")
 [ -n "$release" ] || fail 'Missing fuselier version.'
 revision=
-if [ "$action" = Install ]; then check_releases; fi
-note "fuselier v$release from ${revision:-$source_dir}"
+if [ -n "$downloaded" ]; then note "fuselier v$release from GitHub ($downloaded), in a temporary folder removed after setup"
+else
+    if [ "$action" = Install ]; then check_releases; fi
+    note "fuselier v$release from ${revision:-$source_dir}"
+fi
 newline='
 '
 tab='	'
@@ -973,13 +983,23 @@ if [ "$action" = Install ] && [ -z "$customize" ]; then
     left=
     covered=
     rerun="sh $(quote "$source_dir/install.sh")"
+    rerun_customize="$rerun --customize"
+    if [ -n "$downloaded" ]; then
+        rerun='curl -fsSL https://raw.githubusercontent.com/dimitritholen/fuselier/main/install.sh'
+        if ! command -v curl >/dev/null 2>&1; then
+            rerun='wget -qO- https://raw.githubusercontent.com/dimitritholen/fuselier/main/install.sh'
+            if wget --help 2>&1 | grep -q -e --no-hsts; then rerun='wget -q --no-hsts -O- https://raw.githubusercontent.com/dimitritholen/fuselier/main/install.sh'; fi
+        fi
+        rerun_customize="$rerun | sh -s -- --customize"
+        rerun="$rerun | sh"
+    fi
     for i in 1 2; do
         case $picks in *"$i"*) ;; *) continue ;; esac
         name=Claude\ Code
         if [ "$i" = 2 ]; then name=Codex; fi
         case $conflicts$newer in
             *"$i"*) picks=$(printf '%s' "$picks" | tr -d "$i")
-                    todo "$name guidance was skipped: its files changed outside fuselier. Review them with:" "$rerun --customize" ;;
+                    todo "$name guidance was skipped: its files changed outside fuselier. Review them with:" "$rerun_customize" ;;
         esac
         clients=${clients:+$clients,}$(if [ "$i" = 1 ]; then echo claude; else echo codex; fi)
         agents=${agents:+$agents, }$name
@@ -1140,16 +1160,16 @@ EOF
                 done) finished="$finished$first$newline" ;;
                 todo) case $first in
                     hook) todo 'Your own pre-commit hook was kept. To run the checks, add this line after its own checks:' "$(quote "$second") || exit 1" ;;
-                    checks) todo 'No checks were detected. To add one, run:' "cd $(quote "$project") && $rerun --customize" ;;
+                    checks) todo 'No checks were detected. To add one, run:' "cd $(quote "$project") && $rerun_customize" ;;
                     client) todo "The ${second%%	*} completion hook was not added: ${second#*	} To add it, run:" \
-                              "cd $(quote "$project") && $rerun --customize" ;;
+                              "cd $(quote "$project") && $rerun_customize" ;;
                     tool) todo "${second%%	*} could not be installed. Install it with:" "${second#*	}" ;;
                     blocked) todo "Project setup waits for $second. After installing it, run:" "cd $(quote "$project") && $rerun" ;;
                     missing) todo "Project setup waits for $second. Install it yourself, then run:" "cd $(quote "$project") && $rerun" ;;
                     partial) name=${second%%	*} rest=${second#*	}
                              todo "The $name install stopped halfway. Its files were kept at ${rest%%	*}. To move them aside and retry, run:" \
                                   "mv $(quote "${rest%%	*}") $(quote "${rest#*	}") && cd $(quote "$project") && $rerun" ;;
-                    kept) todo 'The existing project approval was kept. To change it, run:' "cd $(quote "$project") && $rerun --customize" ;;
+                    kept) todo 'The existing project approval was kept. To change it, run:' "cd $(quote "$project") && $rerun_customize" ;;
                     esac ;;
             esac
         done < "$notes"
@@ -1182,7 +1202,7 @@ EOF
         ui_out '' "  $rerun"
     fi
     ui_blank
-    note 'More options: rerun the installer with --customize.'
+    note 'More options: rerun the installer and choose 4 Customize.'
     exit 0
 fi
 
@@ -1352,3 +1372,45 @@ else
     say 'Uninstall finished.'
     note 'Start a fresh agent session to load changes.'
 fi
+}
+
+fuselier_download() {
+    repo=https://github.com/dimitritholen/fuselier
+    ref=${FUSELIER_REF:-main}
+    stop() {
+        printf '%s\n' "$1" "Nothing changed." >&2
+        exit 1
+    }
+    case $ref in -*|/*|*..*|*//*|*/|*[!A-Za-z0-9._/-]*) stop "FUSELIER_REF is not a branch name: $ref" ;; esac
+    if ! (: </dev/tty) 2>/dev/null; then
+        stop 'fuselier asks its questions in a terminal, and none is available here. Run the command in a terminal window.'
+    fi
+    if command -v curl >/dev/null 2>&1; then fetch='curl -fsSL --proto =https --tlsv1.2 -o'
+    elif command -v wget >/dev/null 2>&1; then
+        fetch='wget -q -O'
+        if wget --help 2>&1 | grep -q -e --no-hsts; then fetch='wget -q --no-hsts -O'; fi
+    else stop 'fuselier needs curl or wget to download. Install one of them, or clone the repository and run install.sh.'
+    fi
+    command -v tar >/dev/null 2>&1 || stop 'fuselier needs tar to unpack the download. Install it and run the command again.'
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/fuselier.XXXXXX") || stop 'Could not create a temporary folder.'
+    trap 'rm -rf "$tmp"' EXIT
+    trap 'exit 130' HUP INT TERM
+    printf 'Downloading fuselier (%s) from %s\n' "$ref" "$repo"
+    $fetch "$tmp/fuselier.tar.gz" "$repo/archive/refs/heads/$ref.tar.gz" ||
+        stop "Download failed: $repo/archive/refs/heads/$ref.tar.gz"
+    mkdir "$tmp/src"
+    tar -xzf "$tmp/fuselier.tar.gz" -C "$tmp/src" || stop 'Could not unpack the download.'
+    for dir in "$tmp/src"/*; do break; done
+    [ -f "$dir/install.sh" ] && [ -f "$dir/tools.py" ] || stop 'The download is incomplete.'
+    status=0
+    FUSELIER_ARCHIVE_REF=$ref sh "$dir/install.sh" "$@" </dev/tty || status=$?
+    exit "$status"
+}
+
+fuselier() {
+    case $0 in install.sh|*/install.sh) if [ -f "$0" ]; then fuselier_install "$@"; return; fi ;; esac
+    fuselier_download "$@"
+}
+
+fuselier "$@"
+}

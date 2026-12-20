@@ -1,3 +1,47 @@
+if ($PSCommandPath -notlike '*\install.ps1') {
+    & {
+        $ErrorActionPreference = 'Stop'
+        $ProgressPreference = 'SilentlyContinue'
+        $repo = 'https://github.com/dimitritholen/fuselier'
+        $ref = if ($env:FUSELIER_REF) { $env:FUSELIER_REF } else { 'main' }
+        if ($ref -notmatch '^[A-Za-z0-9._][A-Za-z0-9._/-]*$' -or $ref -match '\.\.|//|/$') {
+            throw "FUSELIER_REF is not a branch name: $ref. Nothing changed."
+        }
+        if ([Console]::IsInputRedirected) {
+            throw 'fuselier asks its questions in a terminal, and input here is redirected. Run the command in a PowerShell window. Nothing changed.'
+        }
+        $shell = Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' })
+        $archive = "$repo/archive/refs/heads/$ref.zip"
+        $tmp = Join-Path ([IO.Path]::GetTempPath()) "fuselier-$([Guid]::NewGuid().ToString('N').Substring(0, 12))"
+        $protocols = [Net.ServicePointManager]::SecurityProtocol
+        $marker = $env:FUSELIER_ARCHIVE_REF, $env:FUSELIER_ARCHIVE_START, $env:FUSELIER_ARCHIVE_POLICY
+        try {
+            [void][IO.Directory]::CreateDirectory($tmp)
+            Write-Host "Downloading fuselier ($ref) from $repo"
+            [Net.ServicePointManager]::SecurityProtocol = $protocols -bor [Net.SecurityProtocolType]::Tls12
+            try { Invoke-WebRequest -UseBasicParsing -Uri $archive -OutFile "$tmp\fuselier.zip" }
+            catch { throw "Download failed: $archive. $($_.Exception.Message) Nothing changed." }
+            try {
+                Add-Type -AssemblyName System.IO.Compression.FileSystem
+                [IO.Compression.ZipFile]::ExtractToDirectory("$tmp\fuselier.zip", "$tmp\src")
+            } catch { throw "Could not unpack the download. $($_.Exception.Message) Nothing changed." }
+            $dir = @(Get-ChildItem -LiteralPath "$tmp\src" -Directory) | Select-Object -First 1
+            if (!$dir -or !(Test-Path -LiteralPath "$($dir.FullName)\install.ps1") -or !(Test-Path -LiteralPath "$($dir.FullName)\tools.py")) {
+                throw 'The download is incomplete. Nothing changed.'
+            }
+            $env:FUSELIER_ARCHIVE_REF = $ref
+            $env:FUSELIER_ARCHIVE_START = if ($PWD.Provider.Name -eq 'FileSystem') { $PWD.ProviderPath }
+            $env:FUSELIER_ARCHIVE_POLICY = $env:PSExecutionPolicyPreference
+            & $shell -NoProfile -ExecutionPolicy Bypass -File "$($dir.FullName)\install.ps1" @args
+            if ($LASTEXITCODE) { throw "fuselier setup stopped with exit code $LASTEXITCODE." }
+        } finally {
+            $env:FUSELIER_ARCHIVE_REF, $env:FUSELIER_ARCHIVE_START, $env:FUSELIER_ARCHIVE_POLICY = $marker
+            [Net.ServicePointManager]::SecurityProtocol = $protocols
+            Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    } @args
+    return
+}
 $ErrorActionPreference = 'Stop'
 $ui = $null
 $styled = $false
@@ -11,6 +55,10 @@ $written = $false
 $declined = $false
 $esc = [char]27
 $off = "$esc[0m"
+$downloaded = $env:FUSELIER_ARCHIVE_REF
+if ($downloaded -and $env:FUSELIER_ARCHIVE_START) { Set-Location -LiteralPath $env:FUSELIER_ARCHIVE_START }
+if ($downloaded) { $env:PSExecutionPolicyPreference = $env:FUSELIER_ARCHIVE_POLICY }
+$env:FUSELIER_ARCHIVE_REF = $env:FUSELIER_ARCHIVE_START = $env:FUSELIER_ARCHIVE_POLICY = $null
 
 function Update-FuselierSize {
     $script:cols = [Console]::WindowWidth
@@ -208,6 +256,12 @@ function Show-FuselierRow([bool]$Focus, [bool]$Checked, [int]$Number, [string]$L
     }
 }
 
+function Read-FuselierKey {
+    $ctrlC = [Console]::TreatControlCAsInput
+    [Console]::TreatControlCAsInput = $true
+    try { [Console]::ReadKey($true) } finally { [Console]::TreatControlCAsInput = $ctrlC }
+}
+
 function Restore-FuselierTerminal {
     if (!$styled) { return }
     Clear-FuselierFooter -Leave
@@ -267,9 +321,13 @@ function Start-FuselierTools([string]$Project) {
         }
     } finally { Pop-Location }
 }
-if ($args.Count -eq 2 -and $args[0] -eq '--tools') { Start-FuselierTools $args[1]; return }
+if ($args.Count -eq 2 -and $args[0] -eq '--tools') {
+    if ($downloaded) { throw '--tools needs a fuselier clone. Clone the repository and run .\install.ps1 --tools from it.' }
+    Start-FuselierTools $args[1]; return
+}
 $customize = $args.Count -eq 1 -and $args[0] -eq '--customize'
 $action = if ($args.Count -eq 1 -and $args[0] -eq '--uninstall') { 'Uninstall' }
+    elseif ($args.Count -and !$customize -and $downloaded) { throw 'Global setup takes --customize, --uninstall or no arguments.' }
     elseif ($args.Count -and !$customize) { throw 'Global setup takes --customize or no arguments. Run .\install.ps1 or .\uninstall.ps1.' }
     else { 'Install' }
 $startDir = (Get-Location).ProviderPath
@@ -330,7 +388,7 @@ $sources = "$PSScriptRoot\AGENTS.md","$PSScriptRoot\.agents\skills\fuselier-corr
 $release = [int]([regex]::Match([IO.File]::ReadAllText($sources[0]), '## fuselier coding rules \(v(\d+)\)').Groups[1].Value)
 if (!$release) { throw 'Missing fuselier version.' }
 $revision = ''
-if ($action -eq 'Install') {
+if ($action -eq 'Install' -and !$downloaded) {
     $git = (Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
     if (!$git -or $env:GIT_DIR -or $env:GIT_WORK_TREE -or !(Test-Path -LiteralPath "$PSScriptRoot\.git")) {
         Write-FuselierNote 'No native fuselier Git checkout. Using bundled files offline.'
@@ -376,7 +434,8 @@ if ($action -eq 'Install') {
         }
     }
 }
-Write-FuselierNote "fuselier v$release from $PSScriptRoot $revision"
+if ($downloaded) { Write-FuselierNote "fuselier v$release from GitHub ($downloaded), in a temporary folder removed after setup" }
+else { Write-FuselierNote "fuselier v$release from $PSScriptRoot $revision" }
 $contents = foreach ($source in $sources) {
     if (!$revision) { $utf8.GetString([IO.File]::ReadAllBytes($source)) }
     else {
@@ -749,11 +808,11 @@ if ($action -eq 'Install' -and !$customize) {
                 Show-FuselierChoice ($cursor -eq 4) 4 'Customize' 'Choose agents, checks and optional steps yourself'
                 Write-FuselierRaw "$esc[J"
                 Show-FuselierFooter 'Move',$arrows,'Pick','1-4','Select','Enter','Cancel','q'
-                $press = [Console]::ReadKey($true)
+                $press = Read-FuselierKey
                 $key = switch ($press.Key) { UpArrow { 'k' } DownArrow { 'j' } Enter { 'enter' } Escape { 'q' } default { [string]$press.KeyChar } }
                 if ($key -eq 'k') { $cursor = ($cursor + 2) % 4 + 1 }
                 elseif ($key -eq 'j') { $cursor = $cursor % 4 + 1 }
-                elseif ($key -match '^[q\x04\x1a]$') { Clear-FuselierFooter -Leave; Write-FuselierRaw "$esc[?25h"; Write-FuselierLine 'Cancelled. Nothing changed.'; return }
+                elseif ($key -match '^[q\x03\x04\x1a]$') { Clear-FuselierFooter -Leave; Write-FuselierRaw "$esc[?25h"; Write-FuselierLine 'Cancelled. Nothing changed.'; return }
                 elseif ($key -match '^[1-4]$' -or $key -eq 'enter') {
                     if ($key -ne 'enter') { $cursor = [int]$key }
                     if ($cursor -eq 4) { $customize = $true } else { $level = $levels[$cursor - 1][0] }
@@ -803,12 +862,18 @@ if ($action -eq 'Install' -and !$customize) {
     $finished = [Collections.Generic.List[string]]::new()
     $covered = $false
     $rerun = "& $(ConvertTo-FuselierQuote "$PSScriptRoot\install.ps1")"
+    $rerunCustomize = "$rerun --customize"
+    if ($downloaded) {
+        $raw = 'https://raw.githubusercontent.com/dimitritholen/fuselier/main/install.ps1'
+        $rerun = "irm $raw | iex"
+        $rerunCustomize = "& ([scriptblock]::Create((irm $raw))) --customize"
+    }
     $clients = @()
     $agents = @()
     foreach ($i in @($picks)) {
         if ($detected[$i] -match 'conflict|newer') {
             $picks = @($picks | Where-Object { $_ -ne $i })
-            Add-FuselierTodo "$($labels[$i]) guidance was skipped: its files changed outside fuselier. Review them with:" "$rerun --customize"
+            Add-FuselierTodo "$($labels[$i]) guidance was skipped: its files changed outside fuselier. Review them with:" "$rerunCustomize"
         }
         $clients += @('claude', 'codex')[$i]
         $agents += $labels[$i]
@@ -972,10 +1037,10 @@ if ($action -eq 'Install' -and !$customize) {
             $kind, $first, $second = $result.Split("`t", 3)
             if ($kind -eq 'done') { $finished.Add($first) }
             elseif ($first -eq 'hook') { Add-FuselierTodo 'Your own pre-commit hook was kept. To run the checks, add this line after its own checks:' "$(ConvertTo-FuselierShellQuote $second) || exit 1" }
-            elseif ($first -eq 'checks') { Add-FuselierTodo 'No checks were detected. To add one, run:' "$cd$rerun --customize" }
+            elseif ($first -eq 'checks') { Add-FuselierTodo 'No checks were detected. To add one, run:' "$cd$rerunCustomize" }
             elseif ($first -eq 'client') {
                 $name, $reason = $second.Split("`t", 2)
-                Add-FuselierTodo "The $name completion hook was not added: $reason To add it, run:" "$cd$rerun --customize"
+                Add-FuselierTodo "The $name completion hook was not added: $reason To add it, run:" "$cd$rerunCustomize"
             } elseif ($first -eq 'tool') {
                 $tool, $command = $second.Split("`t", 2)
                 Add-FuselierTodo "$tool could not be installed. Install it with:" $command
@@ -987,7 +1052,7 @@ if ($action -eq 'Install' -and !$customize) {
                 Add-FuselierTodo "The $name install stopped halfway. Its files were kept at $path. To move them aside and retry, run:" `
                     "Move-Item -LiteralPath $(ConvertTo-FuselierQuote $path) -Destination $(ConvertTo-FuselierQuote $aside) -ErrorAction Stop; $cd$rerun"
             }
-            elseif ($first -eq 'kept') { Add-FuselierTodo 'The existing project approval was kept. To change it, run:' "$cd$rerun --customize" }
+            elseif ($first -eq 'kept') { Add-FuselierTodo 'The existing project approval was kept. To change it, run:' "$cd$rerunCustomize" }
         }
     }
     if (!$project -and !$covered) { Add-FuselierTodo 'No project was set up. To set one up, run this inside it:' $rerun }
@@ -1016,7 +1081,7 @@ if ($action -eq 'Install' -and !$customize) {
         Write-FuselierOut "  $rerun" ''
     }
     Write-FuselierLine ''
-    Write-FuselierNote 'More options: rerun the installer with --customize.'
+    Write-FuselierNote 'More options: rerun the installer and choose 4 Customize.'
     return
 }
 
@@ -1049,7 +1114,7 @@ while ($true) {
         Show-FuselierFooter 'Move',$arrows,'Toggle','Space 1-6','Review','Enter','Cancel','q'
     } else { Write-Host 'Up/Down or k/j move | Space or 1-6 toggle | Enter review | q cancel' }
     if ($interactive) {
-        $press = [Console]::ReadKey($true)
+        $press = Read-FuselierKey
         $key = switch ($press.Key) {
             UpArrow { 'k' }
             DownArrow { 'j' }
@@ -1060,7 +1125,7 @@ while ($true) {
     } else {
         $key = [Console]::ReadLine()
     }
-    if ($null -eq $key -or $key -match '^[q\x04\x1a]$') { Clear-FuselierFooter -Leave; Write-FuselierLine 'Cancelled. Profiles unchanged.'; return }
+    if ($null -eq $key -or $key -match '^[q\x03\x04\x1a]$') { Clear-FuselierFooter -Leave; Write-FuselierLine 'Cancelled. Profiles unchanged.'; return }
     if ($key.Length -eq 0) {
         if (!$selected.Count -and $action -eq 'Uninstall') { Clear-FuselierFooter -Leave; Write-FuselierLine 'No profiles selected. Nothing changed.'; return }
         if (!$selected[6] -or $selected.Count -gt 1) { break }

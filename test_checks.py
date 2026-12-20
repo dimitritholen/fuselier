@@ -597,6 +597,15 @@ class Installer(unittest.TestCase):
         self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
+    def test_docs_name_the_clone_folder_for_every_local_installer_command(self):
+        local = re.compile(r"`(sh |\.\\)(un)?install\.(sh|ps1)")
+        repo = Path(__file__).resolve().parent
+        for name in ("README.md", "PRINCIPLES.md"):
+            for sentence in re.split(r"(?<=[.!?])\s+", (repo / name).read_text(encoding="utf-8")):
+                if local.search(sentence):
+                    with self.subTest(name=name, sentence=sentence[:60]):
+                        self.assertIn("clone's own folder", sentence)
+
     def test_plain_when_piped(self):
         output = self.run_installer("\n1\n\n\n\n")
         for line in ("How should fuselier work with you?", "Review and confirm", "Continue? [Y/n] ", "Setup finished",
@@ -606,6 +615,216 @@ class Installer(unittest.TestCase):
         self.assertIn(f"\n  {rerun}\n", output)
         self.assertTrue((self.home / ".claude" / "CLAUDE.md").is_file())
         self.assertFalse((self.home / ".fuselier").exists())
+
+    def offline_download(self, *tools):
+        import tarfile
+        archive = self.home.parent / "main.tar.gz"
+        with tarfile.open(archive, "w:gz") as bundle:
+            bundle.add(self.source, arcname="fuselier-main")
+        log = self.home.parent / "fetch.log"
+        hsts = ('[ "$1" = --help ] && { echo "  --no-hsts  disable HSTS"; exit 0; }\n'
+                'case " $* " in *" --no-hsts "*) ;; *) : > "$HOME/.wget-hsts" ;; esac\n')
+        for name in tools:
+            self.stub(name, (hsts if name == "wget" else "") + f'printf "%s\\n" "$*" >> {shlex.quote(str(log))}\n'
+                            'while [ "$#" -gt 1 ]; do case $1 in -o|-O) out=$2 ;; esac; shift; done\n'
+                            f'cp {shlex.quote(str(archive))} "$out"\n')
+        self.tmp = self.home.parent / "tmp"
+        self.tmp.mkdir()
+        return log
+
+    def home_entries(self):
+        return [path.name for path in self.home.iterdir() if path.name != "AppData"]
+
+    def one_liner(self, *args):
+        return ["sh", "-c", 'script=$1; shift; exec sh -s -- "$@" < "$script"', "sh", str(self.source / "install.sh"), *args]
+
+    def iex(self, *args, **env):
+        script = str(self.source / "install.ps1").replace("'", "''")
+        command = (f"[IO.File]::ReadAllText('{script}') | iex" if not args else
+                   f"& ([scriptblock]::Create([IO.File]::ReadAllText('{script}'))) {' '.join(args)}")
+        command = f"try {{ {command} }} catch {{ 'stopped: ' + $_.Exception.Message }}; 'shell still open'"
+        return subprocess.run(["powershell.exe", "-NoProfile", "-Command", command], input="", env=dict(self.env, **env),
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=self.home)
+
+    @unittest.skipIf(os.name == "nt", "needs a POSIX pseudo-terminal")
+    def test_one_liner_sets_up_cancels_and_reruns_from_a_temporary_copy(self):
+        log = self.offline_download("curl")
+        path = self.sandbox(tools=(*self.SHELL, "tar", "gzip", "cp"))
+        keys = [(b"(Enter keeps Balanced): ", b"\r"), (b"Choose 1-3 (Enter for none): ", b"1\r"),
+                (b"Project folder: ", b"\r")]
+        output, code, _ = self.terminal(self.one_liner(), [*keys, (b"Continue? [Y/n] ", b"n\r")], NO_COLOR="1",
+                                        PATH=path, TMPDIR=str(self.tmp))
+        self.assertEqual(code, 0, output)
+        self.assertIn("Downloading fuselier (main) from https://github.com/dimitritholen/fuselier", output)
+        self.assertIn("Cancelled. Nothing changed.", output)
+        self.assertEqual(self.home_entries(), [])
+        self.assertEqual(list(self.tmp.iterdir()), [])
+        self.assertIn("https://github.com/dimitritholen/fuselier/archive/refs/heads/main.tar.gz", log.read_text())
+        for attempt in ("fresh", "unchanged"):
+            output, code, _ = self.terminal(self.one_liner(), [*keys, (b"Continue? [Y/n] ", b"\r")], NO_COLOR="1",
+                                            PATH=path, TMPDIR=str(self.tmp))
+            self.assertEqual(code, 0, output)
+            self.assertIn("Setup finished", output)
+            self.assertIn("\n  curl -fsSL https://raw.githubusercontent.com/dimitritholen/fuselier/main/install.sh | sh\r\n",
+                          output.replace("\r\r\n", "\r\n"))
+            self.assertNotIn(str(self.tmp), output)
+            self.assertEqual(list(self.tmp.iterdir()), [])
+            rules = (self.home / ".claude" / "CLAUDE.md").read_bytes()
+            if attempt == "fresh":
+                first = rules
+            else:
+                self.assertIn("Claude Code is up to date", output)
+                self.assertEqual(rules, first)
+
+    @unittest.skipIf(os.name == "nt", "needs a POSIX pseudo-terminal")
+    def test_one_liner_with_wget_keeps_the_home_folder_unchanged(self):
+        log = self.offline_download("wget")
+        path = self.sandbox(tools=(*self.SHELL, "tar", "gzip", "cp"))
+        output, code, _ = self.terminal(self.one_liner(), [(b"(Enter keeps Balanced): ", b"\x04")], NO_COLOR="1",
+                                        PATH=path, TMPDIR=str(self.tmp))
+        self.assertEqual(code, 0, output)
+        self.assertIn("Cancelled. Nothing changed.", output)
+        self.assertIn("--no-hsts", log.read_text())
+        self.assertEqual(self.home_entries(), [])
+        self.assertEqual(list(self.tmp.iterdir()), [])
+
+    @unittest.skipIf(os.name == "nt", "POSIX one-liner")
+    def test_one_liner_without_a_terminal_changes_nothing(self):
+        log = self.offline_download("curl")
+        env = dict(self.env, PATH=self.sandbox(tools=(*self.SHELL, "tar", "gzip", "cp")), TMPDIR=str(self.tmp))
+        with (self.source / "install.sh").open("rb") as script:
+            result = subprocess.run(["sh"], stdin=script, env=env, capture_output=True, text=True, cwd=self.home,
+                                    start_new_session=True)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("asks its questions in a terminal", result.stderr)
+        self.assertIn("Nothing changed.", result.stderr)
+        self.assertFalse(log.exists())
+        self.assertEqual(list(self.tmp.iterdir()), [])
+        self.assertEqual(self.home_entries(), [])
+
+    @unittest.skipIf(os.name == "nt", "needs a POSIX pseudo-terminal")
+    def test_one_liner_explains_a_missing_tool_or_failed_download(self):
+        self.offline_download()
+        tools = (*self.SHELL, "tar", "gzip", "cp")
+        cases = (("no curl or wget", (), "fuselier needs curl or wget to download."),
+                 ("failed download", ("curl",), "Download failed: https://github.com/dimitritholen/fuselier/archive/"
+                                                "refs/heads/main.tar.gz"))
+        for case, stubs, message in cases:
+            with self.subTest(case=case):
+                for name in stubs:
+                    self.stub(name, "echo 'curl: (22) The requested URL returned error: 404' >&2\nexit 22\n")
+                output, code, _ = self.terminal(self.one_liner(), [], NO_COLOR="1", PATH=self.sandbox(tools=tools),
+                                                TMPDIR=str(self.tmp))
+                self.assertEqual(code, 1, output)
+                self.assertIn(message, output)
+                self.assertIn("Nothing changed.", output)
+                self.assertEqual(list(self.tmp.iterdir()), [])
+                self.assertEqual(self.home_entries(), [])
+        self.bin.joinpath("tar").unlink()
+        output, code, _ = self.terminal(self.one_liner(), [], NO_COLOR="1", PATH=str(self.bin), TMPDIR=str(self.tmp))
+        self.assertEqual(code, 1, output)
+        self.assertIn("fuselier needs tar to unpack the download.", output)
+
+    @unittest.skipIf(os.name == "nt", "POSIX one-liner")
+    def test_truncated_one_liner_runs_nothing(self):
+        log = self.offline_download("curl")
+        env = dict(self.env, PATH=self.sandbox(tools=(*self.SHELL, "tar", "gzip", "cp", "bash")), TMPDIR=str(self.tmp))
+        data = (self.source / "install.sh").read_bytes()
+        self.assertTrue(data.startswith(b"#!/bin/sh\n{\n"))
+        self.assertTrue(data.endswith(b'\nfuselier "$@"\n}\n'))
+        lines = [n for n in range(len(data)) if data[n - 1:n] == b"\n"]
+        tail = len(data) - len(b'fuselier "$@"\n}\n') - 1
+        cuts = sorted({*lines[3::40], *range(tail, len(data) - 1)})
+        shells = ["sh"] + (["bash"] if shutil.which("bash", path=env["PATH"]) and os.name != "nt" else [])
+        for shell in shells:
+            for cut in cuts:
+                with self.subTest(shell=shell, cut=cut):
+                    result = subprocess.run([shell, "-s", "--", "--uninstall"], input=data[:cut], env=env,
+                                            capture_output=True, cwd=self.home)
+                    self.assertEqual(result.stdout, b"")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertRegex(result.stderr.decode(), re.compile(r"syntax error|unexpected|unterminated", re.I))
+        self.assertFalse(log.exists())
+        self.assertEqual(self.home_entries(), [])
+
+    def test_one_liner_refuses_a_ref_that_is_not_a_branch_name(self):
+        for ref in ("../main", "main;rm", "-x", "a//b"):
+            with self.subTest(ref=ref):
+                if os.name == "nt":
+                    result = self.iex(FUSELIER_REF=ref)
+                    self.assertIn("shell still open", result.stdout)
+                else:
+                    result = subprocess.run(self.one_liner(), env=dict(self.env, FUSELIER_REF=ref), capture_output=True,
+                                            text=True, cwd=self.home)
+                    self.assertEqual(result.returncode, 1)
+                self.assertIn(f"FUSELIER_REF is not a branch name: {ref}", result.stdout + result.stderr)
+                self.assertEqual(self.home_entries(), [])
+
+    @unittest.skipUnless(os.name == "nt", "PowerShell one-liner")
+    def test_iex_one_liner_without_a_console_keeps_the_shell_open(self):
+        self.tmp = self.home.parent / "tmp"
+        self.tmp.mkdir()
+        for args in ((), ("--customize",)):
+            with self.subTest(args=args):
+                result = self.iex(*args, TEMP=str(self.tmp), TMP=str(self.tmp))
+                self.assertIn("stopped: fuselier asks its questions in a terminal", result.stdout, result.stderr)
+                self.assertIn("Nothing changed.", result.stdout)
+                self.assertTrue(result.stdout.rstrip().endswith("shell still open"), result.stdout + result.stderr)
+                self.assertEqual(list(self.tmp.iterdir()), [])
+                self.assertEqual(self.home_entries(), [])
+
+    @unittest.skipIf(os.name == "nt", "POSIX one-liner")
+    def test_downloaded_copy_prints_wget_without_its_hsts_file(self):
+        self.offline_download("wget")
+        self.env.update(FUSELIER_ARCHIVE_REF="main", PATH=self.sandbox(tools=self.SHELL))
+        output = self.run_installer("\n1\n\n\n\n")
+        self.assertIn("\n  wget -q --no-hsts -O- https://raw.githubusercontent.com/dimitritholen/fuselier/main/install.sh | sh\n",
+                      output)
+
+    @unittest.skipUnless(os.name == "nt", "PowerShell one-liner")
+    def test_downloaded_copy_starts_in_the_folder_it_was_given(self):
+        project = self.project(name="Team [1] project")
+        self.env.update(FUSELIER_ARCHIVE_REF="main", FUSELIER_ARCHIVE_START=str(project))
+        output = self.run_installer("\n1\nn\n")
+        self.assertNotIn("Project folder: ", output)
+        self.assertIn("Team [1] project", output)
+        self.assertIn("Cancelled. Nothing changed.", output)
+
+    @unittest.skipUnless(os.name == "nt", "PowerShell one-liner")
+    def test_downloaded_copy_starts_its_tools_with_the_callers_execution_policy(self):
+        log = self.home.parent / "policy.log"
+        (self.source / "tools.py").write_text(
+            f"import os\nopen({str(log)!r}, 'a').write(os.environ.get('PSExecutionPolicyPreference', '-') + '\\n')\n")
+        self.env.pop("PSExecutionPolicyPreference", None)
+        for policy in ("", "RemoteSigned"):
+            with self.subTest(policy=policy):
+                log.unlink(missing_ok=True)
+                self.env.update(FUSELIER_ARCHIVE_REF="main", FUSELIER_ARCHIVE_POLICY=policy)
+                self.assertIn("Verified Python 3.11+", self.run_installer("\n1\n", "--customize"))
+                self.assertEqual(log.read_text(), (policy or "-") + "\n")
+
+    def test_downloaded_copy_prints_the_one_liner(self):
+        self.env["FUSELIER_ARCHIVE_REF"] = "main"
+        output = self.run_installer("\n1\n\n\n\n")
+        raw = "https://raw.githubusercontent.com/dimitritholen/fuselier/main/install"
+        rerun = (f"irm {raw}.ps1 | iex" if os.name == "nt" else
+                 f"curl -fsSL {raw}.sh | sh" if shutil.which("curl", path=self.env["PATH"]) else
+                 f"wget -q --no-hsts -O- {raw}.sh | sh" if "--no-hsts" in subprocess.run(
+                     [shutil.which("wget", path=self.env["PATH"]), "--help"], stdout=subprocess.PIPE,
+                     stderr=subprocess.STDOUT, text=True).stdout
+                 else f"wget -qO- {raw}.sh | sh")
+        self.assertIn(f"\n  {rerun}\n", output)
+        self.assertIn("from GitHub (main), in a temporary folder removed after setup", output)
+        self.assertNotIn("Checking fuselier origin", output)
+        self.assertNotIn(str(self.source), output)
+        self.assertTrue((self.home / ".claude" / "CLAUDE.md").is_file())
+        project = self.project()
+        output = self.run_installer("\n1\nn\n", cwd=project)
+        self.assertIn("Cancelled. Nothing changed.", output)
+        result = subprocess.run(self.installer("--tools", str(project)), env=self.env, capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", cwd=self.home)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--tools needs a fuselier clone.", result.stdout + result.stderr)
 
     def snapshot(self, *folders):
         return {path: path.read_bytes() if path.is_file() else None for folder in folders for path in folder.rglob("*")
@@ -892,6 +1111,124 @@ class Installer(unittest.TestCase):
         self.assertIn("Removed", review)
         self.assertEqual(self.codex_entry(), [])
         self.assertEqual(list(self.home.glob(".fuselier/*/codex-*.hook")), [])
+
+    def test_wizard_removes_project_checks_after_their_completion_hooks(self):
+        project = self.project()
+        self.stage(project, "say.py", "print('say.py ran')\n")
+        self.enable_check(project, sys.executable)
+        state = next(self.home.glob(".fuselier/*/checks.py")).parent
+        hook = project / ".git/hooks/pre-commit"
+        settings = self.home / ".claude/settings.json"
+
+        def wizard(answers):
+            return subprocess.run([sys.executable, "-I", "-S", "-B", str(self.source / "tools.py")], input=answers,
+                                  env=self.env, capture_output=True, text=True, encoding="utf-8", cwd=self.home).stdout
+
+        self.assertIn("Added", wizard(f"3\n{project}\n4\n1\n1\nyes\n"))
+        self.assertIn(str(state.name), settings.read_text(encoding="utf-8"))
+        self.assertIn("Remove the completion hooks first", wizard(f"3\n{project}\n5\n"))
+        self.assertTrue(hook.is_file() and (state / "checks.py").is_file())
+        self.assertIn("Project checks - Skipped", wizard(f"3\n{project}\n5\n\n"))
+        self.assertTrue(hook.is_file() and (state / "approved.json").is_file())
+        marker = state / "last-stop"
+        marker.write_bytes(b"fuselier-stop " + b"a" * 64)
+        before = {path.resolve() for path, data in self.snapshot(project / ".git", state).items()
+                  if data is not None and path.suffix != ".hook"}
+        output = wizard(f"3\n{project}\n4 5\n2\n1\nyes\nyes\n")
+        self.assertIn("Project checks - Removed", output)
+        self.assertLess(output.index(f"Last failed check  {marker}"), output.index("Type yes to remove"))
+        after = {path.resolve() for path, data in self.snapshot(project / ".git", state).items()
+                  if data is not None and path.suffix != ".hook"}
+        self.assertEqual(before - after, self.listed_removals(output))
+        self.assertLess(output.index(f"Commit hook  {hook.resolve()}"), output.index("Type yes to remove"))
+        self.assertNotIn("On-demand launcher", output)
+        self.assertNotIn(str(state.name), settings.read_text(encoding="utf-8"))
+        self.assertEqual([p.name for p in state.iterdir() if p.name != "level"], [])
+        self.assertFalse(hook.exists())
+        self.assertIn("No approved checks", wizard(f"3\n{project}\n5\n"))
+
+    def wizard(self, answers):
+        return subprocess.run([sys.executable, "-I", "-S", "-B", str(self.source / "tools.py")], input=answers,
+                              env=self.env, capture_output=True, text=True, encoding="utf-8", cwd=self.home).stdout
+
+    def manual_checks(self, hook=None):
+        project = self.project(hook=hook)
+        self.stage(project, "say.py", "print('say.py ran')\n")
+        subprocess.run([sys.executable, "-X", "utf8", "-I", "-S", str(self.source / "checks.py"), "manual"], cwd=project,
+                       env=self.env, input=json.dumps([".", "*", sys.executable, "say.py"]) + "\n\nyes\n", text=True,
+                       capture_output=True, check=True)
+        return project, next(self.home.glob(".fuselier/*/checks.py")).parent
+
+    @staticmethod
+    def listed_removals(output):
+        rows = output.split("Removes these files for this project:\n", 1)[1].split("\n\n", 1)[0].splitlines()
+        return {Path(row.strip().split("  ", 1)[1]).resolve() for row in rows}
+
+    def test_wizard_names_the_on_demand_launcher_before_removing_it(self):
+        for hook in (None, "#!/bin/sh\necho own hook\n"):
+            with self.subTest(own_hook=bool(hook)):
+                project, state = self.manual_checks(hook)
+                launcher = (project / ".git/fuselier-pre-commit").resolve()
+                own = project / ".git/hooks/pre-commit"
+                before = self.snapshot(project / ".git", state)
+                output = self.wizard(f"3\n{project}\n5\n\n")
+                self.assertLess(output.index(f"On-demand launcher  {launcher}"), output.index("Type yes to remove"))
+                self.assertLess(output.index(f"Runner copy  {state / 'checks.py'}"), output.index("Type yes to remove"))
+                self.assertNotIn("Commit hook  ", output)
+                self.assertIn("Project checks - Skipped", output)
+                self.assertEqual(self.snapshot(project / ".git", state), before)
+                files = {path.resolve() for path, data in before.items() if data is not None}
+                output = self.wizard(f"3\n{project}\n5\nyes\n")
+                self.assertIn("Project checks - Removed", output)
+                left = {path.resolve() for path, data in self.snapshot(project / ".git", state).items() if data is not None}
+                self.assertEqual(files - left, self.listed_removals(output))
+                self.assertFalse(launcher.exists())
+                self.assertFalse((state / "checks.py").exists())
+                self.assertEqual(own.read_bytes() if hook else own.exists(), hook.encode() if hook else False)
+                shutil.rmtree(project, onerror=lambda f, p, e: (os.chmod(p, 0o700), f(p)))
+                shutil.rmtree(self.home / ".fuselier")
+
+    def test_wizard_keeps_the_runner_while_a_client_still_runs_it(self):
+        project, state = self.manual_checks()
+        settings = self.home / ".claude/settings.json"
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        entry = json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": f"python {state / 'checks.py'} stop"}]}]}})
+        settings.write_text(entry)
+        output = self.wizard(f"3\n{project}\n5\nyes\n")
+        self.assertIn(f"settings in {settings} still run this project's runner", output)
+        self.assertTrue((state / "checks.py").is_file())
+        self.assertEqual(settings.read_text(), entry)
+        settings.unlink()
+        wizard = subprocess.Popen([sys.executable, "-I", "-S", "-B", str(self.source / "tools.py")], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, env=self.env, cwd=self.home)
+        wizard.stdin.write(f"3\n{project}\n5\n".encode())
+        wizard.stdin.flush()
+        seen = b""
+        while b"Type yes to remove" not in seen:
+            chunk = os.read(wizard.stdout.fileno(), 4096)
+            self.assertTrue(chunk, seen.decode(errors="replace"))
+            seen += chunk
+        settings.write_text(entry)
+        rest = wizard.communicate(b"yes\n", timeout=60)[0].decode(errors="replace")
+        self.assertIn("still run this project's runner", rest)
+        self.assertTrue((state / "checks.py").is_file() and (project / ".git/fuselier-pre-commit").is_file())
+
+    def test_wizard_guard_ignores_non_hook_mentions_and_names_stale_receipts(self):
+        project, state = self.manual_checks()
+        receipt = state / "claude-0000.hook"
+        receipt.write_bytes(b"stale")
+        output = self.wizard(f"3\n{project}\n5\nyes\n")
+        self.assertIn(f"completion hook receipts remain: {receipt}", output)
+        self.assertIn("delete these receipts, then retry", output)
+        self.assertTrue(receipt.is_file() and (state / "checks.py").is_file())
+        receipt.unlink()
+        settings = self.home / ".claude/settings.json"
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        permission = json.dumps({"permissions": {"allow": [f"Bash(python {state / 'checks.py'} status)"]}, "hooks": {}})
+        settings.write_text(permission)
+        self.assertIn("Project checks - Removed", self.wizard(f"3\n{project}\n5\nyes\n"))
+        self.assertFalse((state / "checks.py").exists())
+        self.assertEqual(settings.read_text(), permission)
 
     def test_completion_hook_allows_letters_and_refuses_shell_characters(self):
         self.assertIn("Hook\tClaude Code: Added", self.apply_with_home("Jos\u00e9 \u6771\u4eac"))

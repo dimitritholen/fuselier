@@ -20,11 +20,23 @@ fuselier prompts the agent to check what could break for the person opening the 
 
 ## Get started
 
-With Git and Claude Code or Codex CLI installed, [get fuselier](https://github.com/dimitritholen/fuselier) and open a terminal in its folder.
+With Git and Claude Code or Codex CLI installed, open a terminal in your project folder and paste one line.
 
-| PowerShell on Windows (local scripts allowed) | macOS, Linux or WSL |
-| --- | --- |
-| `.\install.ps1` | `sh install.sh` |
+On macOS, Linux or WSL:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/dimitritholen/fuselier/main/install.sh | sh
+```
+
+In PowerShell on Windows:
+
+```powershell
+irm https://raw.githubusercontent.com/dimitritholen/fuselier/main/install.ps1 | iex
+```
+
+The command downloads fuselier from GitHub into a temporary folder, shows one summary and asks once before it changes anything. The temporary folder is removed when setup ends.
+
+Or [clone fuselier](https://github.com/dimitritholen/fuselier), open a terminal in the clone's own folder and run `sh install.sh`, or `.\install.ps1` in PowerShell with local scripts allowed. Run these two only there: in a project folder they can start that project's own `install.sh` or `install.ps1`.
 
 Run it from your project folder, or enter the project path when asked. Press **Enter** to keep the Balanced level. One summary lists the agents found, the level, the project, the tools to install and every file it will write. Press **Enter** to apply. Leave the project empty for just the [coding guidance](AGENTS.md) and two skills.
 
@@ -36,9 +48,9 @@ Restart `claude` or `codex` in your project. Try asking **“Use fuselier-verify
 
 ## Updating
 
-Each project clone keeps its own copy of the fuselier check runner. Updating your fuselier folder does not change projects that are already set up: they keep running the old copy. After an update, run the installer again inside each project clone and press **Enter** to apply. Linked worktrees share their clone's setup. Check that the summary lists the checks you expect for that project.
+Each project clone keeps its own copy of the fuselier check runner. Updating fuselier does not change projects that are already set up: they keep running the old copy. To update, run the one-liner again inside each project clone, or update your fuselier clone and run its installer from the clone's own folder, and press **Enter** to apply. The one-liner always downloads the latest fuselier. Linked worktrees share their clone's setup. Check that the summary lists the checks you expect for that project.
 
-If the summary says it keeps the existing approval, setup leaves the old runner in place. This happens when replacing the approval would drop something, such as a check you added yourself or learning history. To get the new runner, run the installer with `--customize`, leave profiles blank and choose **1 Continue**, **3 Project setup**, your project folder and **3 Choose checks and timing**. Then choose your checks, repairs and learning again, including any check you added yourself. Learning history starts over.
+If the summary says it keeps the existing approval, setup leaves the old runner in place. This happens when replacing the approval would drop something, such as a check you added yourself or learning history. To get the new runner, open [Customize](#customize), leave profiles blank and choose **1 Continue**, **3 Project setup**, your project folder and **3 Choose checks and timing**. Then choose your checks, repairs and learning again, including any check you added yourself. Learning history starts over.
 
 ## Levels and checks
 
@@ -52,7 +64,7 @@ The installer finds the project's tests and linters, installs missing required t
 
 ## Customize
 
-Choose **4 Customize** on the first screen, or run `.\install.ps1 --customize` or `sh install.sh --customize`, for the full menus. Codex skills are also visible to Pi, Antigravity and OpenCode. OpenCode can read Claude skills and falls back to Claude rules without its own.
+From your project, rerun the one-liner and choose **4 Customize** on the first screen for the full menus. Only from the fuselier clone's own folder, run `sh install.sh --customize` or `.\install.ps1 --customize`. Codex skills are also visible to Pi, Antigravity and OpenCode. OpenCode can read Claude skills and falls back to Claude rules without its own.
 
 - **Profiles** for Google Antigravity, Pi, OpenCode and Orca mode, next to Claude Code and Codex.
 - **Global level** and **Project setup** set a level per clone and its linked worktrees, and review optional tools.
@@ -65,10 +77,10 @@ Trust the clone, **all linked worktrees**, Git and your PATH before enabling che
 
 In Customize, leave profiles blank, choose **1 Continue** and enter **1 4** to select **Session controls** and **Launch a session** together. Pick the clients you want controls for, review the files and confirm. Enter your Git project folder, choose one client and confirm the launch.
 
-Next time, run the installer with `--customize`, leave profiles blank, choose **1 Continue** and then **4 Launch a session**. You can still start your agent as usual without temporary controls.
+Next time, open [Customize](#customize), leave profiles blank, choose **1 Continue** and then **4 Launch a session**. You can still start your agent as usual without temporary controls.
 
 Try `/fuselier strict` in Claude Code or `$fuselier strict` in Codex for one session. Use `reset` in place of `strict` to follow the project level again. Codex may use a model turn and ask for shell permission.
 
-Keep the checkout. See [other clients and manual setup](PRINCIPLES.md#agent-setup), [which checks run](PRINCIPLES.md#which-commands-run) and [updates and removal](PRINCIPLES.md#trust-updates-and-removal).
+If you set up from a clone, keep it. See [other clients and manual setup](PRINCIPLES.md#agent-setup), [which checks run](PRINCIPLES.md#which-commands-run) and [updates and removal](PRINCIPLES.md#trust-updates-and-removal).
 
 Lauren Tan (Poteto) inspired the [principles](PRINCIPLES.md). The installer, skills, check levels and hooks are fuselier’s implementation.

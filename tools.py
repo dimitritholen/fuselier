@@ -1140,6 +1140,85 @@ def onboarding():
             return "Removed or already absent for " + ", ".join(names)
         return "Ready for " + ", ".join(names) + ". Choose Launch a session to use them."
 
+    def hooks(common, state):
+        notes = ["User hooks can start in any project.",
+                 "This runner checks only the approved clone and linked worktrees."]
+        if not options("Completion hooks", ["Add for approved development checks", "Remove unchanged wizard entries"],
+                       notes):
+            print("1 Add for approved development checks")
+            print("2 Remove unchanged wizard entries")
+        action = screen.ask("Choose one (Enter skips): ", ("Choose", "1-2"), ("Skip", "Enter"))
+        if action not in ("1", "2"):
+            results.append("Completion hooks - Skipped")
+            return
+        remove = action == "2"
+        if not remove:
+            brand = state.parent.name[1:]
+            _, approval, *_ = q.verified_install(state / "checks.py", state / "approved.json", state / f"{brand}.ts",
+                                                 common / "hooks/pre-commit", common / f"{brand}-pre-commit")
+            if (not approval or not approval.get("dev") or approval["runner"] != q.digest(Path(q.__file__).read_bytes())
+                    or approval["python"] != Path(sys.executable).as_posix()):
+                results.append("Completion hooks - Skipped. Approve development checks with this installer first.")
+                return
+        clients = {name: (client, path) for client, name, path in hook_targets(["claude", "codex"])}
+        labels = list(clients)
+        selected = select("Completion hooks", labels)
+        if not selected:
+            results.append("Completion hooks - Skipped")
+        for i in selected:
+            label = labels[i - 1]
+            client, path = clients[label]
+            step(f"{label} hook at {path}", completion, client, path, state, remove)
+
+    def remove_checks(common, state):
+        if not (state / "approved.json").exists():
+            return "Skipped. No approved checks for this project"
+
+        def runs_runner(path):
+            data = json.loads(path.read_bytes().decode("utf-8-sig"))
+            hooks = data.get("hooks", {}) if isinstance(data, dict) else {}
+            return any(state.name in str(item.get(key, "")).lower()
+                       for groups in (hooks.values() if isinstance(hooks, dict) else ()) if isinstance(groups, list)
+                       for group in groups if isinstance(group, dict) and isinstance(group.get("hooks"), list)
+                       for item in group["hooks"] if isinstance(item, dict) for key in ("command", "commandWindows"))
+
+        def still_used():
+            receipts = sorted(state.glob("*.hook"))
+            for _, name, path in hook_targets(["claude", "codex"]):
+                try:
+                    used = path.is_file() and runs_runner(path)
+                except (OSError, ValueError) as error:
+                    return f"Could not read {path} to check for this project's runner. {error} Review it first"
+                if used and receipts:
+                    return (f"{name} settings in {path} still run this project's runner. Remove the completion hooks first: "
+                            "Completion hooks, Remove unchanged wizard entries")
+                if used:
+                    return f"{name} settings in {path} still run this project's runner. Remove that entry yourself first"
+            if receipts:
+                return ("No settings entry runs this project's runner, but completion hook receipts remain: "
+                        + ", ".join(map(str, receipts)) + ". If you removed those entries yourself, delete these receipts, then retry")
+
+        if reason := still_used():
+            return f"Skipped. {reason}"
+        brand = state.parent.name[1:]
+        target, old, *_, old_extension = q.verified_install(state / "checks.py", state / "approved.json", state / f"{brand}.ts",
+                                                             common / "hooks/pre-commit", common / f"{brand}-pre-commit")
+        rows = q.removals(state, target, old, old_extension)
+        screen.frame("Remove project checks", len(rows) + 6)
+        print("Removes these files for this project:")
+        for label, path in rows:
+            print(f"  {label}  {path}")
+        print()
+        q.note("Remove your own calls to the on-demand launcher first." if old["manual"]
+               else "Hooks of your own are not touched.")
+        print()
+        if screen.ask("Type yes to remove: ", ("Remove", "yes Enter"), ("Cancel", "Enter")) != "yes":
+            return "Skipped"
+        if reason := still_used():
+            return f"Skipped. {reason}"
+        q.main(["disable"])
+        return "Removed"
+
     def preference(state=None):
         screen.frame("Level for this project" if state else "Global level", 14)
         q.choose_level(state)
@@ -1171,8 +1250,8 @@ def onboarding():
         if 3 not in actions:
             results.append(f"Project {folder} - {q.status(state)}")
             return launch
-        choices = select("Project setup", ["Missing tools", "Project level", "Choose checks and timing", "Completion hooks"],
-                         notes=[q.status(state)])
+        choices = select("Project setup", ["Missing tools", "Project level", "Choose checks and timing", "Completion hooks",
+                                           "Remove project checks"], notes=[q.status(state)])
         if 1 in choices:
             step("Tools", setup_tools, state, True)
         if 2 in choices:
@@ -1182,34 +1261,9 @@ def onboarding():
         mode, source = q.level(state, live=False)
         results.append(f"Project {folder} - {mode} ({source})" + (". Automatic checks paused" if mode == "Guided" else ""))
         if 4 in choices:
-            hooks = ["User hooks can start in any project.",
-                     "This runner checks only the approved clone and linked worktrees."]
-            if not options("Completion hooks", ["Add for approved development checks", "Remove unchanged wizard entries"],
-                           hooks):
-                print("1 Add for approved development checks")
-                print("2 Remove unchanged wizard entries")
-            action = screen.ask("Choose one (Enter skips): ", ("Choose", "1-2"), ("Skip", "Enter"))
-            if action not in ("1", "2"):
-                results.append("Completion hooks - Skipped")
-                return launch
-            remove = action == "2"
-            if not remove:
-                brand = state.parent.name[1:]
-                _, approval, *_ = q.verified_install(state / "checks.py", state / "approved.json", state / f"{brand}.ts",
-                                                     common / "hooks/pre-commit", common / f"{brand}-pre-commit")
-                if (not approval or not approval.get("dev") or approval["runner"] != q.digest(Path(q.__file__).read_bytes())
-                        or approval["python"] != Path(sys.executable).as_posix()):
-                    results.append("Completion hooks - Skipped. Approve development checks with this installer first.")
-                    return launch
-            clients = {name: (client, path) for client, name, path in hook_targets(["claude", "codex"])}
-            labels = list(clients)
-            selected = select("Completion hooks", labels)
-            if not selected:
-                results.append("Completion hooks - Skipped")
-            for i in selected:
-                label = labels[i - 1]
-                client, path = clients[label]
-                step(f"{label} hook at {path}", completion, client, path, state, remove)
+            hooks(common, state)
+        if 5 in choices:
+            step("Project checks", remove_checks, common, state)
         return launch
     except EOFError:
         results.append("Input ended. Remaining steps skipped.")

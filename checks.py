@@ -1302,6 +1302,15 @@ def verified_install(runner, receipt, extension, hook, manual):
     return target, old, old_data, old_runner, old_hook, old_extension
 
 
+def removals(state, target, old, old_extension):
+    marker, store, extension = state / "last-stop", state / "learning.json", state / f"{state.parent.name[1:]}.ts"
+    return [*([("Last failed check", marker)] if old_extension and last_failure(marker) else []),
+            *([("Learning history", store)] if old.get("learn") and load_learning(store)[0] else []),
+            ("On-demand launcher" if old["manual"] else "Commit hook", target),
+            *([("Pi extension", extension)] if old_extension else []),
+            ("Runner copy", state / "checks.py"), ("Approval", state / "approved.json")]
+
+
 def main(argv=None, confirm=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("enable", "manual", "check", "disable", "work", "watch", "stop",
@@ -1423,15 +1432,8 @@ def main(argv=None, confirm=None):
         return
     if action == "disable":
         if old:
-            if old_extension and last_failure(marker):
-                marker.unlink()
-            if old.get("learn") and load_learning(store)[0]:
-                store.unlink()
-            target.unlink()
-            if old_extension:
-                extension.unlink()
-            runner.unlink()
-            receipt.unlink()
+            for _, path in removals(state, target, old, old_extension):
+                path.unlink()
             print(f"Removed {target}.")
         return
     if action in ("check", "work", "watch", "feedback"):
