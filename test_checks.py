@@ -966,6 +966,41 @@ class Checks(unittest.TestCase):
         self.stage("fail", "")
         self.assertIn("'make' failed (1)", self.git("commit", "-m", "again", ok=False))
 
+    def test_an_edit_to_a_manifest_staged_at_setup_is_your_own(self):
+        self.stage("README.md", "hello\n")
+        self.git("commit", "-qm", "readme")
+        self.make_project("test:\n\ttrue\n", commit=False, files=[("fail", "")])
+        self.assertIn("'make' failed (1)", self.git("commit", "-m", "first", ok=False))
+        self.stage("Makefile", "# mine\ntest:\n\ttrue\n")
+        output = self.git("commit", "-m", "retry", ok=False)
+        self.assertIn("fuselier: approved your Makefile change", output)
+        self.assertIn("'make' failed (1)", output)
+        self.assertEqual(self.ran(), ["-f Makefile test", "-f Makefile test"])
+
+    def test_an_edit_over_an_uncommitted_change_at_setup_is_your_own(self):
+        self.stage("Makefile", "test:\n\ttrue\n")
+        self.git("commit", "-qm", "before setup")
+        self.make_project("# edited\ntest:\n\ttrue\n", commit=False, files=[("fail", "")])
+        self.stage("Makefile", "# edited again\ntest:\n\ttrue\n")
+        self.assertIn("'make' failed (1)", self.git("commit", "-m", "retry", ok=False))
+        self.git("restore", "--staged", "--worktree", "Makefile")
+        self.assert_waits(self.cli("check"), "make -f Makefile test")
+
+    def test_a_branch_at_the_same_commit_keeps_a_reset_pull_pending(self):
+        self.make_project(dev=True)
+        other = self.other_clone()
+        self.commit_in(other, "Makefile", "test:\n\ttrue\n")
+        self.git("pull", "-q", "--ff-only", str(other), "HEAD")
+        self.git("reset", "-q", "--soft", "HEAD~")
+        self.git("switch", "-qc", "topic")
+        self.assert_waits(self.git("commit", "-m", "reworked"), added=True)
+        self.git("reset", "-q")
+        self.git("switch", "-qc", "again")
+        self.assert_waits(self.cli("work"), added=True)
+        self.git("add", "Makefile")
+        self.assert_waits(self.cli("check"), added=True)
+        self.assertEqual(self.ran(), [])
+
     def test_forward_resets_follow_the_tip(self):
         self.make_project("test:\n\ttrue\n")
         other = self.other_clone()

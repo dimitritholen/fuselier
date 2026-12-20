@@ -413,10 +413,13 @@ def incoming(approval, current):
     known = {name: {approval["configs"].get(name, [None, ""])[1], *approval.get("trusted", {}).get(name, [])}
              for name in current}
     base = versions(head, list(current))
-    foreign = {name for name, oid in base.items() if oid not in known[name]}
-    last = subprocess.run([executable("git"), "-c", "core.fsmonitor=false", "log", "-g", "-1", "--format=%gs", "HEAD"],
-                          capture_output=True).stdout
-    prior = revision("HEAD@{1}") if last.startswith(b"reset:") else None
+    reviewed = head.decode() == approval.get("head")
+    foreign = {name for name, oid in base.items() if oid not in known[name] and not (reviewed and oid not in current[name])}
+    moves = [line.split(b"\0", 1) for line in subprocess.run(
+        [executable("git"), "-c", "core.fsmonitor=false", "log", "-g", "-n", "64", "--format=%H%x00%gs", "HEAD"],
+        capture_output=True).stdout.splitlines()]
+    move = next(((newer, older) for newer, older in zip(moves, moves[1:]) if newer[0] != older[0]), None)
+    prior = move[1][0] if move and move[0][1].startswith(b"reset:") else None
     if prior and prior != head and subprocess.run([executable("git"), "merge-base", "--is-ancestor", prior, head]).returncode:
         foreign.update(name for name, oid in versions(prior, list(current)).items()
                        if oid != base[name] and oid not in known[name])
@@ -543,7 +546,8 @@ def reconcile(old, files, configs, current, state, save=None):
     elif own and missing:
         blamed = sorted({name for check in checks if id(check) in needs for name in declared(check) & set(own)}) or own
         reasons.append(f"your {listing(map(plain, blamed))} change needs {listing(missing)}, which "
-                       f"{'is' if len(missing) == 1 else 'are'} not installed")
+                       f"{'is' if len(missing) == 1 else 'are'} not installed. fuselier approves it on the next check "
+                       f"once {'it is' if len(missing) == 1 else 'they are'} on PATH")
     if broken:
         reasons.append("fuselier cannot read your " + listing(f"{plain(name)} ({error})" for name, error in broken.items()))
     run = [check for check in run if defined_by(check) not in pending]
@@ -1887,7 +1891,7 @@ def main(argv=None, confirm=None):
                            dev=digest(package) if package else None, fix=args.fix_python, formatters=formatters,
                            learn=learning, python_version=sys.version_info[:2] if args.learn_python else None,
                            manual=target == manual, configs=configs, checks=checks, bins=bins,
-                           skipped=[list(item) for item in skipped],
+                           skipped=[list(item) for item in skipped], head=(revision("HEAD") or b"").decode() or None,
                            review=rerun), sort_keys=True).encode()
     reset = old and old.get("learn") and old_data != data and load_learning(store)[0]
     scope = "staged, unstaged and new nonignored" if args.dev else "staged"
