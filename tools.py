@@ -1174,25 +1174,36 @@ def onboarding():
         if not (state / "approved.json").exists():
             return "Skipped. No approved checks for this project"
 
+        def runs_runner(path):
+            data = json.loads(path.read_bytes().decode("utf-8-sig"))
+            hooks = data.get("hooks", {}) if isinstance(data, dict) else {}
+            return any(state.name in str(item.get(key, "")).lower()
+                       for groups in (hooks.values() if isinstance(hooks, dict) else ()) if isinstance(groups, list)
+                       for group in groups if isinstance(group, dict) and isinstance(group.get("hooks"), list)
+                       for item in group["hooks"] if isinstance(item, dict) for key in ("command", "commandWindows"))
+
         def still_used():
-            if any(state.glob("*.hook")):
-                return "Remove its completion hooks first: Completion hooks, Remove unchanged wizard entries"
+            receipts = sorted(state.glob("*.hook"))
             for _, name, path in hook_targets(["claude", "codex"]):
-                if path.is_file() and state.name.lower() in path.read_bytes().decode("utf-8", "replace").lower():
+                try:
+                    used = path.is_file() and runs_runner(path)
+                except (OSError, ValueError) as error:
+                    return f"Could not read {path} to check for this project's runner. {error} Review it first"
+                if used and receipts:
+                    return (f"{name} settings in {path} still run this project's runner. Remove the completion hooks first: "
+                            "Completion hooks, Remove unchanged wizard entries")
+                if used:
                     return f"{name} settings in {path} still run this project's runner. Remove that entry yourself first"
+            if receipts:
+                return ("No settings entry runs this project's runner, but completion hook receipts remain: "
+                        + ", ".join(map(str, receipts)) + ". If you removed those entries yourself, delete these receipts, then retry")
 
         if reason := still_used():
             return f"Skipped. {reason}"
         brand = state.parent.name[1:]
-        extension, store = state / f"{brand}.ts", state / "learning.json"
-        target, old, *_, old_extension = q.verified_install(state / "checks.py", state / "approved.json", extension,
+        target, old, *_, old_extension = q.verified_install(state / "checks.py", state / "approved.json", state / f"{brand}.ts",
                                                              common / "hooks/pre-commit", common / f"{brand}-pre-commit")
-        rows = [("On-demand launcher" if old["manual"] else "Commit hook", target),
-                ("Runner copy", state / "checks.py"), ("Approval", state / "approved.json")]
-        if old.get("learn") and store.exists():
-            rows.append(("Learning history", store))
-        if old_extension:
-            rows.append(("Pi extension", extension))
+        rows = q.removals(state, target, old, old_extension)
         screen.frame("Remove project checks", len(rows) + 6)
         print("Removes these files for this project:")
         for label, path in rows:

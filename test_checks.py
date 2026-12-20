@@ -1126,12 +1126,20 @@ class Installer(unittest.TestCase):
 
         self.assertIn("Added", wizard(f"3\n{project}\n4\n1\n1\nyes\n"))
         self.assertIn(str(state.name), settings.read_text(encoding="utf-8"))
-        self.assertIn("Remove its completion hooks first", wizard(f"3\n{project}\n5\n"))
+        self.assertIn("Remove the completion hooks first", wizard(f"3\n{project}\n5\n"))
         self.assertTrue(hook.is_file() and (state / "checks.py").is_file())
         self.assertIn("Project checks - Skipped", wizard(f"3\n{project}\n5\n\n"))
         self.assertTrue(hook.is_file() and (state / "approved.json").is_file())
+        marker = state / "last-stop"
+        marker.write_bytes(b"fuselier-stop " + b"a" * 64)
+        before = {path.resolve() for path, data in self.snapshot(project / ".git", state).items()
+                  if data is not None and path.suffix != ".hook"}
         output = wizard(f"3\n{project}\n4 5\n2\n1\nyes\nyes\n")
         self.assertIn("Project checks - Removed", output)
+        self.assertLess(output.index(f"Last failed check  {marker}"), output.index("Type yes to remove"))
+        after = {path.resolve() for path, data in self.snapshot(project / ".git", state).items()
+                  if data is not None and path.suffix != ".hook"}
+        self.assertEqual(before - after, self.listed_removals(output))
         self.assertLess(output.index(f"Commit hook  {hook.resolve()}"), output.index("Type yes to remove"))
         self.assertNotIn("On-demand launcher", output)
         self.assertNotIn(str(state.name), settings.read_text(encoding="utf-8"))
@@ -1151,8 +1159,10 @@ class Installer(unittest.TestCase):
                        capture_output=True, check=True)
         return project, next(self.home.glob(".fuselier/*/checks.py")).parent
 
-    def snapshot(self, *folders):
-        return {p: p.read_bytes() for folder in folders for p in sorted(folder.rglob("*")) if p.is_file()}
+    @staticmethod
+    def listed_removals(output):
+        rows = output.split("Removes these files for this project:\n", 1)[1].split("\n\n", 1)[0].splitlines()
+        return {Path(row.strip().split("  ", 1)[1]).resolve() for row in rows}
 
     def test_wizard_names_the_on_demand_launcher_before_removing_it(self):
         for hook in (None, "#!/bin/sh\necho own hook\n"):
@@ -1167,7 +1177,11 @@ class Installer(unittest.TestCase):
                 self.assertNotIn("Commit hook  ", output)
                 self.assertIn("Project checks - Skipped", output)
                 self.assertEqual(self.snapshot(project / ".git", state), before)
-                self.assertIn("Project checks - Removed", self.wizard(f"3\n{project}\n5\nyes\n"))
+                files = {path.resolve() for path, data in before.items() if data is not None}
+                output = self.wizard(f"3\n{project}\n5\nyes\n")
+                self.assertIn("Project checks - Removed", output)
+                left = {path.resolve() for path, data in self.snapshot(project / ".git", state).items() if data is not None}
+                self.assertEqual(files - left, self.listed_removals(output))
                 self.assertFalse(launcher.exists())
                 self.assertFalse((state / "checks.py").exists())
                 self.assertEqual(own.read_bytes() if hook else own.exists(), hook.encode() if hook else False)
@@ -1198,6 +1212,23 @@ class Installer(unittest.TestCase):
         rest = wizard.communicate(b"yes\n", timeout=60)[0].decode(errors="replace")
         self.assertIn("still run this project's runner", rest)
         self.assertTrue((state / "checks.py").is_file() and (project / ".git/fuselier-pre-commit").is_file())
+
+    def test_wizard_guard_ignores_non_hook_mentions_and_names_stale_receipts(self):
+        project, state = self.manual_checks()
+        receipt = state / "claude-0000.hook"
+        receipt.write_bytes(b"stale")
+        output = self.wizard(f"3\n{project}\n5\nyes\n")
+        self.assertIn(f"completion hook receipts remain: {receipt}", output)
+        self.assertIn("delete these receipts, then retry", output)
+        self.assertTrue(receipt.is_file() and (state / "checks.py").is_file())
+        receipt.unlink()
+        settings = self.home / ".claude/settings.json"
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        permission = json.dumps({"permissions": {"allow": [f"Bash(python {state / 'checks.py'} status)"]}, "hooks": {}})
+        settings.write_text(permission)
+        self.assertIn("Project checks - Removed", self.wizard(f"3\n{project}\n5\nyes\n"))
+        self.assertFalse((state / "checks.py").exists())
+        self.assertEqual(settings.read_text(), permission)
 
     def test_completion_hook_allows_letters_and_refuses_shell_characters(self):
         self.assertIn("Hook\tClaude Code: Added", self.apply_with_home("Jos\u00e9 \u6771\u4eac"))
