@@ -607,6 +607,160 @@ class Installer(unittest.TestCase):
         self.assertTrue((self.home / ".claude" / "CLAUDE.md").is_file())
         self.assertFalse((self.home / ".fuselier").exists())
 
+    def offline_download(self, *tools):
+        import tarfile
+        archive = self.home.parent / "main.tar.gz"
+        with tarfile.open(archive, "w:gz") as bundle:
+            bundle.add(self.source, arcname="fuselier-main")
+        log = self.home.parent / "fetch.log"
+        for name in tools:
+            self.stub(name, f'printf "%s\\n" "$*" >> {shlex.quote(str(log))}\n'
+                            'while [ "$#" -gt 1 ]; do case $1 in -o|-O) out=$2 ;; esac; shift; done\n'
+                            f'cp {shlex.quote(str(archive))} "$out"\n')
+        self.tmp = self.home.parent / "tmp"
+        self.tmp.mkdir()
+        return log
+
+    def home_entries(self):
+        return [path.name for path in self.home.iterdir() if path.name != "AppData"]
+
+    def one_liner(self, *args):
+        return ["sh", "-c", 'script=$1; shift; exec sh -s -- "$@" < "$script"', "sh", str(self.source / "install.sh"), *args]
+
+    def iex(self, *args, **env):
+        script = str(self.source / "install.ps1").replace("'", "''")
+        command = (f"[IO.File]::ReadAllText('{script}') | iex; 'shell still open'" if not args else
+                   f"& ([scriptblock]::Create([IO.File]::ReadAllText('{script}'))) {' '.join(args)}; 'shell still open'")
+        return subprocess.run(["powershell.exe", "-NoProfile", "-Command", command], input="", env=dict(self.env, **env),
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=self.home)
+
+    @unittest.skipIf(os.name == "nt", "needs a POSIX pseudo-terminal")
+    def test_one_liner_sets_up_cancels_and_reruns_from_a_temporary_copy(self):
+        log = self.offline_download("curl")
+        path = self.sandbox(tools=(*self.SHELL, "tar", "gzip", "cp"))
+        keys = [(b"(Enter keeps Balanced): ", b"\r"), (b"Choose 1-3 (Enter for none): ", b"1\r"),
+                (b"Project folder: ", b"\r")]
+        output, code, _ = self.terminal(self.one_liner(), [*keys, (b"Continue? [Y/n] ", b"n\r")], NO_COLOR="1",
+                                        PATH=path, TMPDIR=str(self.tmp))
+        self.assertEqual(code, 0, output)
+        self.assertIn("Downloading fuselier (main) from https://github.com/dimitritholen/fuselier", output)
+        self.assertIn("Cancelled. Nothing changed.", output)
+        self.assertEqual(self.home_entries(), [])
+        self.assertEqual(list(self.tmp.iterdir()), [])
+        self.assertIn("https://github.com/dimitritholen/fuselier/archive/refs/heads/main.tar.gz", log.read_text())
+        for attempt in ("fresh", "unchanged"):
+            output, code, _ = self.terminal(self.one_liner(), [*keys, (b"Continue? [Y/n] ", b"\r")], NO_COLOR="1",
+                                            PATH=path, TMPDIR=str(self.tmp))
+            self.assertEqual(code, 0, output)
+            self.assertIn("Setup finished", output)
+            self.assertIn("\n  curl -fsSL https://raw.githubusercontent.com/dimitritholen/fuselier/main/install.sh | sh\r\n",
+                          output.replace("\r\r\n", "\r\n"))
+            self.assertNotIn(str(self.tmp), output)
+            self.assertEqual(list(self.tmp.iterdir()), [])
+            rules = (self.home / ".claude" / "CLAUDE.md").read_bytes()
+            if attempt == "fresh":
+                first = rules
+            else:
+                self.assertIn("Claude Code is up to date", output)
+                self.assertEqual(rules, first)
+
+    @unittest.skipIf(os.name == "nt", "POSIX one-liner")
+    def test_one_liner_without_a_terminal_changes_nothing(self):
+        log = self.offline_download("curl")
+        env = dict(self.env, PATH=self.sandbox(tools=(*self.SHELL, "tar", "gzip", "cp")), TMPDIR=str(self.tmp))
+        with (self.source / "install.sh").open("rb") as script:
+            result = subprocess.run(["sh"], stdin=script, env=env, capture_output=True, text=True, cwd=self.home,
+                                    start_new_session=True)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("asks its questions in a terminal", result.stderr)
+        self.assertIn("Nothing changed.", result.stderr)
+        self.assertFalse(log.exists())
+        self.assertEqual(list(self.tmp.iterdir()), [])
+        self.assertEqual(self.home_entries(), [])
+
+    @unittest.skipIf(os.name == "nt", "needs a POSIX pseudo-terminal")
+    def test_one_liner_explains_a_missing_tool_or_failed_download(self):
+        self.offline_download()
+        tools = (*self.SHELL, "tar", "gzip", "cp")
+        cases = (("no curl or wget", (), "fuselier needs curl or wget to download."),
+                 ("failed download", ("curl",), "Download failed: https://github.com/dimitritholen/fuselier/archive/"
+                                                "refs/heads/main.tar.gz"))
+        for case, stubs, message in cases:
+            with self.subTest(case=case):
+                for name in stubs:
+                    self.stub(name, "echo 'curl: (22) The requested URL returned error: 404' >&2\nexit 22\n")
+                output, code, _ = self.terminal(self.one_liner(), [], NO_COLOR="1", PATH=self.sandbox(tools=tools),
+                                                TMPDIR=str(self.tmp))
+                self.assertEqual(code, 1, output)
+                self.assertIn(message, output)
+                self.assertIn("Nothing changed.", output)
+                self.assertEqual(list(self.tmp.iterdir()), [])
+                self.assertEqual(self.home_entries(), [])
+        self.bin.joinpath("tar").unlink()
+        output, code, _ = self.terminal(self.one_liner(), [], NO_COLOR="1", PATH=str(self.bin), TMPDIR=str(self.tmp))
+        self.assertEqual(code, 1, output)
+        self.assertIn("fuselier needs tar to unpack the download.", output)
+
+    @unittest.skipIf(os.name == "nt", "POSIX one-liner")
+    def test_truncated_one_liner_runs_nothing(self):
+        log = self.offline_download("curl")
+        env = dict(self.env, PATH=self.sandbox(tools=(*self.SHELL, "tar", "gzip", "cp")), TMPDIR=str(self.tmp))
+        data = (self.source / "install.sh").read_bytes()
+        last = data.rstrip(b"\n").rsplit(b"\n", 1)[0] + b"\n"
+        self.assertEqual(data[len(last):], b'fuselier "$@"\n')
+        for cut in (len(data) // 4, len(data) // 2, len(data) * 3 // 4, len(last), len(data) - 3):
+            with self.subTest(cut=cut):
+                result = subprocess.run(["sh"], input=data[:cut], env=env, capture_output=True, cwd=self.home)
+                self.assertEqual(result.stdout, b"")
+                self.assertRegex(result.stderr.decode(), re.compile(r"\A\Z|syntax error|unexpected|unterminated", re.I))
+        self.assertFalse(log.exists())
+        self.assertEqual(self.home_entries(), [])
+
+    def test_one_liner_refuses_a_ref_that_is_not_a_branch_name(self):
+        for ref in ("../main", "main;rm", "-x", "a//b"):
+            with self.subTest(ref=ref):
+                if os.name == "nt":
+                    result = self.iex(FUSELIER_REF=ref)
+                    self.assertIn("shell still open", result.stdout)
+                else:
+                    result = subprocess.run(self.one_liner(), env=dict(self.env, FUSELIER_REF=ref), capture_output=True,
+                                            text=True, cwd=self.home)
+                    self.assertEqual(result.returncode, 1)
+                self.assertIn(f"FUSELIER_REF is not a branch name: {ref}", result.stdout + result.stderr)
+                self.assertEqual(self.home_entries(), [])
+
+    @unittest.skipUnless(os.name == "nt", "PowerShell one-liner")
+    def test_iex_one_liner_without_a_console_keeps_the_shell_open(self):
+        self.tmp = self.home.parent / "tmp"
+        self.tmp.mkdir()
+        for args in ((), ("--customize",)):
+            with self.subTest(args=args):
+                result = self.iex(*args, TEMP=str(self.tmp), TMP=str(self.tmp))
+                self.assertIn("asks its questions in a terminal", result.stdout, result.stderr)
+                self.assertIn("Nothing changed.", result.stdout)
+                self.assertTrue(result.stdout.rstrip().endswith("shell still open"), result.stdout + result.stderr)
+                self.assertEqual(list(self.tmp.iterdir()), [])
+                self.assertEqual(self.home_entries(), [])
+
+    def test_downloaded_copy_prints_the_one_liner(self):
+        self.env["FUSELIER_ARCHIVE_REF"] = "main"
+        output = self.run_installer("\n1\n\n\n\n")
+        raw = "https://raw.githubusercontent.com/dimitritholen/fuselier/main/install"
+        rerun = (f"irm {raw}.ps1 | iex" if os.name == "nt" else
+                 f"curl -fsSL {raw}.sh | sh" if shutil.which("curl", path=self.env["PATH"]) else f"wget -qO- {raw}.sh | sh")
+        self.assertIn(f"\n  {rerun}\n", output)
+        self.assertIn("from GitHub (main), in a temporary folder removed after setup", output)
+        self.assertNotIn("Checking fuselier origin", output)
+        self.assertNotIn(str(self.source), output)
+        self.assertTrue((self.home / ".claude" / "CLAUDE.md").is_file())
+        project = self.project()
+        output = self.run_installer("\n1\nn\n", cwd=project)
+        self.assertIn("Cancelled. Nothing changed.", output)
+        result = subprocess.run(self.installer("--tools", str(project)), env=self.env, capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", cwd=self.home)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--tools needs a fuselier clone.", result.stdout + result.stderr)
+
     def snapshot(self, *folders):
         return {path: path.read_bytes() if path.is_file() else None for folder in folders for path in folder.rglob("*")
                 if not path.is_relative_to(self.home / "AppData")}
