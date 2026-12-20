@@ -347,6 +347,10 @@ def remember(approval, changed, versions):
     return trusted
 
 
+def review_command(approval):
+    return approval.get("review") or f"{cli_command()} enable"
+
+
 def reconcile(old, files, configs, changed, state, save=None):
     previous = old["checks"]
     names = listing(changed)
@@ -377,11 +381,12 @@ def reconcile(old, files, configs, changed, state, save=None):
     skipped = [check for check in previous if defined_by(check) in changed]
     print(f"fuselier: new checks from {names} change wait for review, because {reason}. "
           "The previously approved checks still run" + (f", except {listing(map(show, skipped))}" if skipped else "")
-          + f". To review, run: {old.get('review') or cli_command() + ' enable'}", flush=True)
+          + f". To review, run: {review_command(old)}", flush=True)
     return dict(old, checks=[check for check in previous if check not in skipped])
 
 
-def applicable(files, changed, choices):
+def applicable(files, changed, approval):
+    choices = approval["checks"]
     roots = {p.parent for p in files if p.name in MANIFESTS}
     python_roots = {P(d) for d, kind, _ in choices if kind in ("ruff", "pytest")}
 
@@ -445,7 +450,7 @@ def applicable(files, changed, choices):
             jobs[target, tuple(argv)] = min(hits)
     if changed - covered:
         print(f"fuselier: no selected project check covers {len(changed - covered)} path(s), "
-              f"including {str(min(changed - covered))!r}. Use enable to review coverage.")
+              f"including {str(min(changed - covered))!r}. To review coverage, run: {review_command(approval)}")
     return jobs, covered
 
 
@@ -724,7 +729,7 @@ def working_check(approval, store, history=None, retry=(), state=None):
         approval = reconcile(approval, entries, {str(path): approval["configs"][str(path)] if path not in drift
                                                  else list(entries[path]) for path in files if is_config(path)},
                              sorted(map(str, drift)), store.parent)
-    jobs, covered = applicable(files, changed, approval["checks"])
+    jobs, covered = applicable(files, changed, approval)
     snapshot = files if jobs else [p for p in changed if p in files and p.suffix in approval["learn"]]
     with tempfile.TemporaryDirectory(prefix="fuselier-work-") if jobs or snapshot else nullcontext() as tmp:
         dest = Path(tmp) if tmp else None
@@ -1624,7 +1629,7 @@ def main(argv=None, confirm=None):
                                 "--no-textconv", "--ignore-submodules=none", "-z")))
         if old.get("learn"):
             regression_checks(store, old["learn"], files, changed)
-        jobs, _ = applicable(files, changed, old["checks"])
+        jobs, _ = applicable(files, changed, old)
         with tempfile.TemporaryDirectory(prefix="fuselier-") as tmp:
             if jobs:
                 export_index(files, Path(tmp))

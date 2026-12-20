@@ -1043,6 +1043,7 @@ class Installer(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("fuselier: new checks from the Makefile change wait for review", result.stderr)
                 self.assertIn(f". To review, run: {rerun}\n", result.stderr)
+                self.assertIn(f"including 'notes.txt'. To review coverage, run: {rerun}\n", result.stderr)
 
     def snapshot(self, *folders):
         return {path: path.read_bytes() if path.is_file() else None for folder in folders for path in folder.rglob("*")
