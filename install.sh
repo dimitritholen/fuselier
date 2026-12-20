@@ -985,7 +985,10 @@ if [ "$action" = Install ] && [ -z "$customize" ]; then
     rerun_customize="$rerun --customize"
     if [ -n "$downloaded" ]; then
         rerun='curl -fsSL https://raw.githubusercontent.com/dimitritholen/fuselier/main/install.sh'
-        if ! command -v curl >/dev/null 2>&1; then rerun='wget -qO- https://raw.githubusercontent.com/dimitritholen/fuselier/main/install.sh'; fi
+        if ! command -v curl >/dev/null 2>&1; then
+            rerun='wget -qO- https://raw.githubusercontent.com/dimitritholen/fuselier/main/install.sh'
+            if wget --help 2>&1 | grep -q -e --no-hsts; then rerun='wget -q --no-hsts -O- https://raw.githubusercontent.com/dimitritholen/fuselier/main/install.sh'; fi
+        fi
         rerun_customize="$rerun | sh -s -- --customize"
         rerun="$rerun | sh"
     fi

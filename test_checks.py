@@ -631,8 +631,9 @@ class Installer(unittest.TestCase):
 
     def iex(self, *args, **env):
         script = str(self.source / "install.ps1").replace("'", "''")
-        command = (f"[IO.File]::ReadAllText('{script}') | iex; 'shell still open'" if not args else
-                   f"& ([scriptblock]::Create([IO.File]::ReadAllText('{script}'))) {' '.join(args)}; 'shell still open'")
+        command = (f"[IO.File]::ReadAllText('{script}') | iex" if not args else
+                   f"& ([scriptblock]::Create([IO.File]::ReadAllText('{script}'))) {' '.join(args)}")
+        command = f"try {{ {command} }} catch {{ 'stopped: ' + $_.Exception.Message }}; 'shell still open'"
         return subprocess.run(["powershell.exe", "-NoProfile", "-Command", command], input="", env=dict(self.env, **env),
                               capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=self.home)
 
@@ -750,11 +751,19 @@ class Installer(unittest.TestCase):
         for args in ((), ("--customize",)):
             with self.subTest(args=args):
                 result = self.iex(*args, TEMP=str(self.tmp), TMP=str(self.tmp))
-                self.assertIn("asks its questions in a terminal", result.stdout, result.stderr)
+                self.assertIn("stopped: fuselier asks its questions in a terminal", result.stdout, result.stderr)
                 self.assertIn("Nothing changed.", result.stdout)
                 self.assertTrue(result.stdout.rstrip().endswith("shell still open"), result.stdout + result.stderr)
                 self.assertEqual(list(self.tmp.iterdir()), [])
                 self.assertEqual(self.home_entries(), [])
+
+    @unittest.skipIf(os.name == "nt", "POSIX one-liner")
+    def test_downloaded_copy_prints_wget_without_its_hsts_file(self):
+        self.offline_download("wget")
+        self.env.update(FUSELIER_ARCHIVE_REF="main", PATH=self.sandbox(tools=self.SHELL))
+        output = self.run_installer("\n1\n\n\n\n")
+        self.assertIn("\n  wget -q --no-hsts -O- https://raw.githubusercontent.com/dimitritholen/fuselier/main/install.sh | sh\n",
+                      output)
 
     @unittest.skipUnless(os.name == "nt", "PowerShell one-liner")
     def test_downloaded_copy_starts_in_the_folder_it_was_given(self):

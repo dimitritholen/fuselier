@@ -5,11 +5,10 @@ if ($PSCommandPath -notlike '*\install.ps1') {
         $repo = 'https://github.com/dimitritholen/fuselier'
         $ref = if ($env:FUSELIER_REF) { $env:FUSELIER_REF } else { 'main' }
         if ($ref -notmatch '^[A-Za-z0-9._][A-Za-z0-9._/-]*$' -or $ref -match '\.\.|//|/$') {
-            Write-Host "FUSELIER_REF is not a branch name: $ref"; Write-Host 'Nothing changed.'; return
+            throw "FUSELIER_REF is not a branch name: $ref. Nothing changed."
         }
         if ([Console]::IsInputRedirected) {
-            Write-Host 'fuselier asks its questions in a terminal, and input here is redirected. Run the command in a PowerShell window.'
-            Write-Host 'Nothing changed.'; return
+            throw 'fuselier asks its questions in a terminal, and input here is redirected. Run the command in a PowerShell window. Nothing changed.'
         }
         $shell = Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' })
         $archive = "$repo/archive/refs/heads/$ref.zip"
@@ -21,18 +20,19 @@ if ($PSCommandPath -notlike '*\install.ps1') {
             Write-Host "Downloading fuselier ($ref) from $repo"
             [Net.ServicePointManager]::SecurityProtocol = $protocols -bor [Net.SecurityProtocolType]::Tls12
             try { Invoke-WebRequest -UseBasicParsing -Uri $archive -OutFile "$tmp\fuselier.zip" }
-            catch { Write-Host "Download failed: $archive"; Write-Host $_.Exception.Message; Write-Host 'Nothing changed.'; return }
+            catch { throw "Download failed: $archive. $($_.Exception.Message) Nothing changed." }
             try {
                 Add-Type -AssemblyName System.IO.Compression.FileSystem
                 [IO.Compression.ZipFile]::ExtractToDirectory("$tmp\fuselier.zip", "$tmp\src")
-            } catch { Write-Host 'Could not unpack the download.'; Write-Host $_.Exception.Message; Write-Host 'Nothing changed.'; return }
+            } catch { throw "Could not unpack the download. $($_.Exception.Message) Nothing changed." }
             $dir = @(Get-ChildItem -LiteralPath "$tmp\src" -Directory) | Select-Object -First 1
             if (!$dir -or !(Test-Path -LiteralPath "$($dir.FullName)\install.ps1") -or !(Test-Path -LiteralPath "$($dir.FullName)\tools.py")) {
-                Write-Host 'The download is incomplete.'; Write-Host 'Nothing changed.'; return
+                throw 'The download is incomplete. Nothing changed.'
             }
             $env:FUSELIER_ARCHIVE_REF = $ref
             $env:FUSELIER_ARCHIVE_START = if ($PWD.Provider.Name -eq 'FileSystem') { $PWD.ProviderPath }
             & $shell -NoProfile -ExecutionPolicy Bypass -File "$($dir.FullName)\install.ps1" @args
+            if ($LASTEXITCODE) { throw "fuselier setup stopped with exit code $LASTEXITCODE." }
         } finally {
             $env:FUSELIER_ARCHIVE_REF, $env:FUSELIER_ARCHIVE_START = $marker
             [Net.ServicePointManager]::SecurityProtocol = $protocols
