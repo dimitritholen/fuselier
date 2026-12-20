@@ -564,8 +564,8 @@ class Checks(unittest.TestCase):
         self.call("git", "-C", str(other), "commit", "-qm", f"other {name}")
 
     def assert_waits(self, output, skipped="", added=False):
-        self.assertIn("fuselier: new checks wait for review because the Makefile change came with a commit, pull or "
-                      "merge, not as your own uncommitted edit. The approved checks still run "
+        self.assertIn("fuselier: new checks wait for review because the Makefile change is not your own edit of a "
+                      "version you reviewed (it may have come with a commit, pull or merge). The approved checks still run "
                       + ("without the new Makefile" if added else "with the approved Makefile")
                       + (f", except {skipped}" if skipped else "") + ". To review, run: ", output)
         self.assertIn("checks.py' enable", output)
@@ -624,11 +624,11 @@ class Checks(unittest.TestCase):
         self.commit_in(other, "Makefile", "test:\n\ttrue\nlint:\n\ttrue\n")
         self.git("pull", "-q", "--ff-only", str(other), "HEAD")
         self.stage("notes.txt", "pulled\n")
-        self.assert_waits(self.git("commit", "-m", "after pull"), "make -f Makefile test")
+        self.assert_waits(self.git("commit", "-m", "after pull"))
         self.assertEqual(self.ran(), [])
         self.stage("Makefile", "test:\n\ttrue\nlint:\n\ttrue\ndocs-lint:\n\ttrue\n")
-        self.assert_waits(self.git("commit", "-m", "edited"), "make -f Makefile test")
-        self.assertEqual(self.ran(), [])
+        self.assert_waits(self.git("commit", "-m", "edited"))
+        self.assertEqual(self.ran(), ["-f Makefile test"])
         self.assertEqual(approval.read_bytes(), before)
 
     def test_merge_in_progress_and_a_merge_pull_wait_for_review(self):
@@ -697,7 +697,7 @@ class Checks(unittest.TestCase):
         self.stage("x.c", "int x;\n")
         output = self.git("commit", "-m", "code")
         self.assertIn("1 project command(s) exited successfully", output)
-        self.assertIn("except make -f Makefile test in sub/", output)
+        self.assertNotIn("except", output)
 
     def test_a_reset_after_a_pull_keeps_the_pulled_makefile_pending(self):
         self.make_project(dev=True)
@@ -721,7 +721,7 @@ class Checks(unittest.TestCase):
         self.stage("fail", "")
         output = self.git("commit", "-m", "lint", ok=False)
         self.assertIn("fuselier: approved new checks from your Makefile change: make -f Makefile lint\n", output)
-        self.assertIn("because the requirements.txt change came with a commit, pull or merge", output)
+        self.assertIn("because the requirements.txt change is not your own edit", output)
         self.assertIn("'make' failed (1)", output)
 
     def test_a_package_manager_change_is_not_the_same_check(self):
@@ -891,7 +891,7 @@ class Checks(unittest.TestCase):
         self.stage("Makefile", "test:\n\ttrue\n")
         output = self.git("commit", "-m", "back")
         self.assertIn("approving your Makefile change would drop the check make -f Makefile lint", output)
-        self.assertNotIn("came with a commit", output)
+        self.assertNotIn("may have come with a commit", output)
         self.cli("enable", answer="\n\nyes\n")
         self.stage("requirements.txt", "requests\n")
         self.assertIn("approved your requirements.txt change", self.git("commit", "-m", "deps"))
@@ -977,14 +977,16 @@ class Checks(unittest.TestCase):
         self.assertIn("'make' failed (1)", output)
         self.assertEqual(self.ran(), ["-f Makefile test", "-f Makefile test"])
 
-    def test_an_edit_over_an_uncommitted_change_at_setup_is_your_own(self):
+    def test_an_edit_over_an_unreviewed_head_runs_the_approved_version(self):
         self.stage("Makefile", "test:\n\ttrue\n")
         self.git("commit", "-qm", "before setup")
         self.make_project("# edited\ntest:\n\ttrue\n", commit=False, files=[("fail", "")])
         self.stage("Makefile", "# edited again\ntest:\n\ttrue\n")
-        self.assertIn("'make' failed (1)", self.git("commit", "-m", "retry", ok=False))
+        output = self.git("commit", "-m", "retry", ok=False)
+        self.assertIn("Makefile change is not your own edit of a version you reviewed", output)
+        self.assertIn("'make' failed (1)", output)
         self.git("restore", "--staged", "--worktree", "Makefile")
-        self.assertIn("approved your Makefile change", self.cli("check", ok=False))
+        self.assertIn("is not your own edit", self.cli("check", ok=False))
 
     def test_setup_over_a_pulled_makefile_keeps_it_pending(self):
         self.make_project(dev=True, files=[("x.c", "int x;\n")])
@@ -1001,13 +1003,13 @@ class Checks(unittest.TestCase):
                 self.cli("enable", "--dev", answer="\n\nyes\n")
             self.git("reset", "-q", "--hard", "HEAD")
             (self.root / "Makefile").write_text(f"# mine\ntest:\n\ttrue\n# {change}\n", encoding="utf-8")
-            self.assertIn("came with a commit", self.cli("work"))
+            self.assertIn("may have come with a commit", self.cli("work"))
             self.git("add", "Makefile")
-            self.assertIn("came with a commit", self.cli("check"))
+            self.assertIn("may have come with a commit", self.cli("check"))
             self.git("checkout", "-qb", f"away-{change}")
             self.git("checkout", "-q", "-")
-            self.assertIn("came with a commit", self.cli("check"))
-            self.assertEqual(self.ran(), [])
+            self.assertIn("may have come with a commit", self.cli("check"))
+            self.assertEqual(self.ran(), [] if change == "delete" else ["-f Makefile test"] * 3)
             self.git("reset", "-q", "--hard", "HEAD")
 
     def test_an_unrelated_history_move_keeps_a_setup_edit_your_own(self):
@@ -1054,6 +1056,43 @@ class Checks(unittest.TestCase):
         self.assertGreater(len(self.git("reflog").splitlines()), 70)
         self.assert_waits(self.cli("work"), added=True)
 
+    def test_first_setup_does_not_trust_an_unseen_head_version(self):
+        self.stage("Makefile", "test:\n\ttrue\n")
+        self.git("commit", "-qm", "upstream")
+        approval = self.make_project(commit=False, files=[("Makefile", "build:\n\ttrue\n")])
+        self.assertNotIn("Makefile", json.loads(approval.read_text())["trusted"])
+        self.stage("x.c", "int x;\n")
+        output = self.git("commit", "-m", "fix", "--only", "x.c")
+        self.assertIn("Makefile change is not your own edit of a version you reviewed", output)
+        self.assertEqual(self.ran(), [])
+
+    def test_a_pulled_deletion_keeps_the_approved_file(self):
+        probe = "import os, sys; sys.exit(0 if os.path.exists('requirements.txt') else 7)"
+        self.make_project(files=[("requirements.txt", "requests\n")],
+                          answer=json.dumps([".", "*.c", sys.executable, "-c", probe]) + "\n\nyes\n")
+        other = self.other_clone()
+        self.call("git", "-C", str(other), "rm", "-q", "requirements.txt")
+        self.call("git", "-C", str(other), "commit", "-qm", "drop requirements")
+        self.git("pull", "-q", "--ff-only", str(other), "HEAD")
+        self.stage("x.c", "int x;\n")
+        output = self.git("commit", "-m", "code")
+        self.assertIn("requirements.txt change is not your own edit", output)
+        self.assertIn("1 project command(s) exited successfully", output)
+
+    def test_a_setup_version_survives_many_later_edits(self):
+        self.make_project("test:\n\ttrue\n")
+        branch = self.git("branch", "--show-current").strip()
+        self.git("checkout", "-qb", "busy")
+        for number in range(20):
+            self.stage("Makefile", f"# {number}\ntest:\n\ttrue\n")
+            self.assertIn("fuselier: approved your Makefile change", self.git("commit", "-m", f"edit {number}"))
+        self.git("checkout", "-q", branch)
+        self.stage("Makefile", "# release\ntest:\n\ttrue\n")
+        self.stage("fail", "")
+        output = self.git("commit", "-m", "release fix", ok=False)
+        self.assertIn("fuselier: approved your Makefile change", output)
+        self.assertIn("'make' failed (1)", output)
+
     def test_forward_resets_follow_the_tip(self):
         self.make_project("test:\n\ttrue\n")
         other = self.other_clone()
@@ -1066,7 +1105,8 @@ class Checks(unittest.TestCase):
         self.git("fetch", "-q", str(other), "HEAD")
         self.git("reset", "-q", "--hard", "FETCH_HEAD")
         self.stage("Makefile", "# mine\ntest:\n\ttrue\ntypecheck:\n\ttrue\n")
-        self.assert_waits(self.git("commit", "-m", "comment"), "make -f Makefile lint and make -f Makefile test")
+        self.assert_waits(self.git("commit", "-m", "comment"))
+        self.assertEqual(self.ran(), ["-f Makefile lint", "-f Makefile lint", "-f Makefile test", "-f Makefile test"])
 
     def test_restoring_a_declined_target_keeps_it_skipped(self):
         approval = self.make_project("lint:\n\ttrue\ntest:\n\ttrue\n", answer="1\n\nyes\n")
@@ -1462,7 +1502,7 @@ class Installer(unittest.TestCase):
                 self.stage(project, "notes.txt", "changed\n")
                 result = subprocess.run([*git, "notes"], env=self.env, capture_output=True, text=True, encoding="utf-8")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertIn("fuselier: new checks wait for review because the Makefile change came with", result.stderr)
+                self.assertIn("fuselier: new checks wait for review because the Makefile change is not your own edit", result.stderr)
                 self.assertIn(f". To review, run: {rerun}\n", result.stderr)
                 self.assertIn("including 'notes.txt'.\n", result.stderr)
                 self.assertEqual(result.stderr.count(rerun), 1, result.stderr)

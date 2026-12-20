@@ -349,13 +349,6 @@ def private_tools(state, checks, bins):
     return known
 
 
-def defined_by(check):
-    folder, _, argv = check
-    name = ("Makefile" if Path(argv[0]).stem in ("make", "gmake") else
-            "package.json" if Path(argv[0]).stem in LOCKS.values() else None)
-    return str(P(folder) / name) if name else None
-
-
 def declared(check):
     folder, kind, argv = check
     names = ({"Makefile"} if Path(argv[0]).stem in ("make", "gmake") else
@@ -404,19 +397,25 @@ def versions(commit, names):
 
 
 def reviewed(approval, name):
-    return {"", approval["configs"].get(name, [None, ""])[1], *approval.get("trusted", {}).get(name, [])}
+    return {approval["configs"].get(name, [None, ""])[1], *approval.get("trusted", {}).get(name, []),
+            *approval.get("reviewed", {}).get(name, [])}
 
 
 def baseline(old, configs):
-    names = sorted(configs.keys() | (old or {}).get("configs", {}).keys())
+    old = old or {}
+    names = sorted(configs.keys() | old.get("configs", {}).keys())
     head = revision("HEAD")
-    trusted = {name: [item for item in [*(old or {}).get("trusted", {}).get(name, []),
-                                        (old or {}).get("configs", {}).get(name, [None, None])[1]] if item]
-               for name in names}
-    for name, oid in (versions(head, names) if head and names else {}).items():
-        if oid and (not old or oid in reviewed(old, name)):
-            trusted[name].append(oid)
-    return {name: list(dict.fromkeys(items))[-16:] for name, items in trusted.items() if items}
+    absent = versions(head, names) if head and names else dict.fromkeys(names, "")
+    trusted = {name: [*old.get("trusted", {}).get(name, []), *old["configs"][name][1:]] if name in old.get("configs", {})
+               else old.get("trusted", {}).get(name, []) for name in names}
+    shown = {name: [*old.get("reviewed", {}).get(name, []), *configs.get(name, [None])[1:],
+                    *([""] if name in configs and not absent[name] else [])] for name in names}
+    return ({name: list(dict.fromkeys(items))[-16:] for name, items in trusted.items() if items},
+            {name: list(dict.fromkeys(items)) for name, items in shown.items() if items})
+
+
+def removed(head, name):
+    return bool(git("--literal-pathspecs", "log", "-1", "--format=%H", head, "--", name).strip())
 
 
 def incoming(approval, current):
@@ -428,7 +427,8 @@ def incoming(approval, current):
         return set()
     known = {name: reviewed(approval, name) for name in current}
     base = versions(head, list(current))
-    foreign = {name for name, oid in base.items() if oid not in known[name]}
+    foreign = {name for name, oid in base.items() if oid not in known[name]
+               or not oid and approval["configs"].get(name) and removed(head, name)}
     for depth in (["-n", "64"], []):
         moves = [line.split(b"\0", 1) for line in subprocess.run(
             [executable("git"), "-c", "core.fsmonitor=false", "log", "-g", *depth, "--format=%H%x00%gs", "HEAD"],
@@ -555,8 +555,8 @@ def reconcile(old, files, configs, current, state, save=None):
         print(approval, flush=True)
     reasons = []
     if foreign:
-        reasons.append(f"the {listing(map(plain, sorted(foreign)))} change came with a commit, pull or merge, "
-                       "not as your own uncommitted edit")
+        reasons.append(f"the {listing(map(plain, sorted(foreign)))} change is not your own edit of a version you "
+                       "reviewed (it may have come with a commit, pull or merge)")
     if own and lost:
         reasons.append(f"approving your {listing(map(plain, own))} change would drop "
                        + listing(f"the check {show(check)}" for check in lost))
@@ -567,7 +567,6 @@ def reconcile(old, files, configs, current, state, save=None):
                        f"once {'it is' if len(missing) == 1 else 'they are'} on PATH")
     if broken:
         reasons.append("fuselier cannot read your " + listing(f"{plain(name)} ({error})" for name, error in broken.items()))
-    run = [check for check in run if defined_by(check) not in pending]
     if reasons:
         tail = (f" To review, run: {advice()}" if foreign or lost or missing else " Fix the file and commit again.")
         kept = sorted(name for name, entry in pending.items() if entry)
@@ -1908,7 +1907,7 @@ def main(argv=None, confirm=None):
                            dev=digest(package) if package else None, fix=args.fix_python, formatters=formatters,
                            learn=learning, python_version=sys.version_info[:2] if args.learn_python else None,
                            manual=target == manual, configs=configs, checks=checks, bins=bins,
-                           skipped=[list(item) for item in skipped], trusted=baseline(old, configs),
+                           skipped=[list(item) for item in skipped], **dict(zip(("trusted", "reviewed"), baseline(old, configs))),
                            review=rerun), sort_keys=True).encode()
     reset = (old and old.get("learn") and dict(old, trusted=None) != dict(json.loads(data), trusted=None)
              and load_learning(store)[0])
