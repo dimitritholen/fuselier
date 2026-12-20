@@ -997,7 +997,7 @@ class Checks(unittest.TestCase):
                 self.git("rm", "-q", "Makefile")
                 self.cli("enable", "--dev", answer="\nyes\n")
             else:
-                self.stage("Makefile", "lint:\n\ttrue\n")
+                self.stage("Makefile", "test:\n\ttrue\n")
                 self.cli("enable", "--dev", answer="\n\nyes\n")
             self.git("reset", "-q", "--hard", "HEAD")
             (self.root / "Makefile").write_text(f"# mine\ntest:\n\ttrue\n# {change}\n", encoding="utf-8")
