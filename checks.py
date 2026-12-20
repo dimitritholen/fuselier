@@ -403,6 +403,22 @@ def versions(commit, names):
     return found
 
 
+def reviewed(approval, name):
+    return {"", approval["configs"].get(name, [None, ""])[1], *approval.get("trusted", {}).get(name, [])}
+
+
+def baseline(old, configs):
+    names = sorted(configs.keys() | (old or {}).get("configs", {}).keys())
+    head = revision("HEAD")
+    trusted = {name: [item for item in [*(old or {}).get("trusted", {}).get(name, []),
+                                        (old or {}).get("configs", {}).get(name, [None, None])[1]] if item]
+               for name in names}
+    for name, oid in (versions(head, names) if head and names else {}).items():
+        if oid and (not old or oid in reviewed(old, name)):
+            trusted[name].append(oid)
+    return {name: list(dict.fromkeys(items))[-16:] for name, items in trusted.items() if items}
+
+
 def incoming(approval, current):
     names = [os.fsdecode(line) for line in git("rev-parse", *(arg for name in OPERATIONS for arg in ("--git-path", name))).splitlines()]
     if any(Path(name).exists() for name in names):
@@ -410,14 +426,15 @@ def incoming(approval, current):
     head = revision("HEAD")
     if not head:
         return set()
-    known = {name: {approval["configs"].get(name, [None, ""])[1], *approval.get("trusted", {}).get(name, [])}
-             for name in current}
+    known = {name: reviewed(approval, name) for name in current}
     base = versions(head, list(current))
-    reviewed = head.decode() == approval.get("head")
-    foreign = {name for name, oid in base.items() if oid not in known[name] and not (reviewed and oid not in current[name])}
-    moves = [line.split(b"\0", 1) for line in subprocess.run(
-        [executable("git"), "-c", "core.fsmonitor=false", "log", "-g", "-n", "64", "--format=%H%x00%gs", "HEAD"],
-        capture_output=True).stdout.splitlines()]
+    foreign = {name for name, oid in base.items() if oid not in known[name]}
+    for depth in (["-n", "64"], []):
+        moves = [line.split(b"\0", 1) for line in subprocess.run(
+            [executable("git"), "-c", "core.fsmonitor=false", "log", "-g", *depth, "--format=%H%x00%gs", "HEAD"],
+            capture_output=True).stdout.splitlines()]
+        if len({oid for oid, _ in moves}) > 1 or len(moves) < 64:
+            break
     move = next(((newer, older) for newer, older in zip(moves, moves[1:]) if newer[0] != older[0]), None)
     prior = move[1][0] if move and move[0][1].startswith(b"reset:") else None
     if prior and prior != head and subprocess.run([executable("git"), "merge-base", "--is-ancestor", prior, head]).returncode:
@@ -1891,9 +1908,10 @@ def main(argv=None, confirm=None):
                            dev=digest(package) if package else None, fix=args.fix_python, formatters=formatters,
                            learn=learning, python_version=sys.version_info[:2] if args.learn_python else None,
                            manual=target == manual, configs=configs, checks=checks, bins=bins,
-                           skipped=[list(item) for item in skipped], head=(revision("HEAD") or b"").decode() or None,
+                           skipped=[list(item) for item in skipped], trusted=baseline(old, configs),
                            review=rerun), sort_keys=True).encode()
-    reset = old and old.get("learn") and old_data != data and load_learning(store)[0]
+    reset = (old and old.get("learn") and dict(old, trusted=None) != dict(json.loads(data), trusted=None)
+             and load_learning(store)[0])
     scope = "staged, unstaged and new nonignored" if args.dev else "staged"
     question = f"Allow these checks to run {scope} project code as you? Type yes: "
     if confirm is None:

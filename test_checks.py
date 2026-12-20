@@ -984,7 +984,49 @@ class Checks(unittest.TestCase):
         self.stage("Makefile", "# edited again\ntest:\n\ttrue\n")
         self.assertIn("'make' failed (1)", self.git("commit", "-m", "retry", ok=False))
         self.git("restore", "--staged", "--worktree", "Makefile")
-        self.assert_waits(self.cli("check"), "make -f Makefile test")
+        self.assertIn("approved your Makefile change", self.cli("check", ok=False))
+
+    def test_setup_over_a_pulled_makefile_keeps_it_pending(self):
+        self.make_project(dev=True, files=[("x.c", "int x;\n")])
+        other = self.other_clone()
+        for change in ("delete", "replace"):
+            self.commit_in(other, "Makefile", f"test:\n\ttrue\n# {change}\n")
+            self.git("pull", "-q", "--ff-only", str(other), "HEAD")
+            self.assert_waits(self.cli("check"), added=True)
+            if change == "delete":
+                self.git("rm", "-q", "Makefile")
+                self.cli("enable", "--dev", answer="\nyes\n")
+            else:
+                self.stage("Makefile", "lint:\n\ttrue\n")
+                self.cli("enable", "--dev", answer="\n\nyes\n")
+            self.git("reset", "-q", "--hard", "HEAD")
+            (self.root / "Makefile").write_text(f"# mine\ntest:\n\ttrue\n# {change}\n", encoding="utf-8")
+            self.assertIn("came with a commit", self.cli("work"))
+            self.git("add", "Makefile")
+            self.assertIn("came with a commit", self.cli("check"))
+            self.git("checkout", "-qb", f"away-{change}")
+            self.git("checkout", "-q", "-")
+            self.assertIn("came with a commit", self.cli("check"))
+            self.assertEqual(self.ran(), [])
+            self.git("reset", "-q", "--hard", "HEAD")
+
+    def test_an_unrelated_history_move_keeps_a_setup_edit_your_own(self):
+        self.stage("README.md", "hello\n")
+        self.git("commit", "-qm", "readme")
+        self.make_project("test:\n\ttrue\n", commit=False, files=[("fail", "")])
+        other = self.other_clone()
+        moves = [lambda: (self.commit_in(other, "notes.md", "theirs\n"),
+                          self.git("pull", "-q", "--ff-only", str(other), "HEAD")),
+                 lambda: (self.stage("docs.md", "docs\n"), self.git("commit", "-qm", "docs", "--only", "docs.md")),
+                 lambda: (self.stage("docs.md", "more\n"),
+                          self.git("commit", "-q", "--amend", "-m", "docs", "--only", "docs.md"))]
+        for number, move in enumerate(moves):
+            self.assertIn("'make' failed (1)", self.git("commit", "-m", "try", ok=False))
+            move()
+            self.stage("Makefile", f"# edit {number}\ntest:\n\ttrue\n")
+            output = self.git("commit", "-m", "retry", ok=False)
+            self.assertIn("fuselier: approved your Makefile change", output)
+            self.assertIn("'make' failed (1)", output)
 
     def test_a_branch_at_the_same_commit_keeps_a_reset_pull_pending(self):
         self.make_project(dev=True)
@@ -1000,6 +1042,17 @@ class Checks(unittest.TestCase):
         self.git("add", "Makefile")
         self.assert_waits(self.cli("check"), added=True)
         self.assertEqual(self.ran(), [])
+
+    def test_many_same_commit_entries_keep_a_reset_pull_pending(self):
+        self.make_project(dev=True)
+        other = self.other_clone()
+        self.commit_in(other, "Makefile", "test:\n\ttrue\n")
+        self.git("pull", "-q", "--ff-only", str(other), "HEAD")
+        self.git("reset", "-q", "--soft", "HEAD~")
+        for _ in range(70):
+            self.git("reset", "-q", "--soft", "HEAD")
+        self.assertGreater(len(self.git("reflog").splitlines()), 70)
+        self.assert_waits(self.cli("work"), added=True)
 
     def test_forward_resets_follow_the_tip(self):
         self.make_project("test:\n\ttrue\n")
@@ -1072,7 +1125,7 @@ class Checks(unittest.TestCase):
         self.assertIn("ran-manual", output)
         self.assertEqual(self.ran(), ["-f Makefile test", "-f Makefile test"])
         self.assertEqual({key: value for key, value in json.loads(approval.read_text()).items() if key != "trusted"},
-                         json.loads(before))
+                         {key: value for key, value in json.loads(before).items() if key != "trusted"})
         self.assertIn("approving your Makefile change would drop", self.git("commit", "--allow-empty", "-m", "still own"))
         self.stage("Makefile", "test:\n\ttrue\nlint:\n\ttrue\ntypecheck:\n\ttrue\n")
         output = self.git("commit", "-m", "add typecheck")
