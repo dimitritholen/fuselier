@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 ANSI_PIPE = ("import runpy, sys\n"
@@ -249,7 +251,8 @@ class Checks(unittest.TestCase):
         self.assertIn("2 project command(s) exited successfully", self.cli("check"))
         self.assertIn("apps/b run lint", log.read_text().replace("\\", "/"))
         self.stage("apps/a/package.json", '{"scripts":{"test":"exit 2"}}')
-        self.assertIn("configuration changed", self.cli("check", ok=False))
+        self.assertIn("fuselier: approved your apps/a/package.json change. The approved checks stay the same.",
+                      self.cli("check"))
 
     def test_ownership(self):
         self.hook.write_text("#!/bin/sh\nexit 3\n")
@@ -315,7 +318,7 @@ class Checks(unittest.TestCase):
         self.assertEqual(feature.read_text(), "fixed")
         self.assertEqual((self.root / "README.md").read_text(), "docs  ")
         (self.root / "package.json").write_text("{}")
-        self.assertIn("configuration changed", self.cli("work", ok=False))
+        self.assertIn("fuselier: approved your package.json change. The approved checks stay the same.", self.cli("work"))
         self.assertEqual(before, index.read_bytes())
         self.cli("disable")
         self.assertFalse(runner.with_name("fuselier.ts").exists())
@@ -515,6 +518,202 @@ class Checks(unittest.TestCase):
         self.assertEqual(report.count(" -> "), 2)
         self.assertNotEqual(source.read_text(), text)
         self.assertEqual(unrelated.read_text(), text)
+
+    def make_project(self, makefile=None, manual=None, dev=False, commit=True):
+        stub = self.root.parent / "bin" / ("make.cmd" if os.name == "nt" else "make")
+        stub.parent.mkdir(exist_ok=True)
+        stub.write_bytes(b'@echo %*>> "%LOG%"\r\n@if exist fail exit /b 1\r\n' if os.name == "nt" else
+                         b'#!/bin/sh\necho "$*" >> "$LOG"\n[ ! -e fail ]\n')
+        stub.chmod(0o700)
+        self.env["PATH"] = str(stub.parent) + os.pathsep + self.env["PATH"]
+        self.stage("notes.txt", "notes\n")
+        if makefile:
+            self.stage("Makefile", makefile)
+        extra = json.dumps(manual) + "\n" if manual else ""
+        self.cli("enable", *(["--dev"] if dev else []), answer=("\n" if makefile else "") + extra + "\nyes\n")
+        if commit:
+            self.git("commit", "-qm", "base")
+        self.log = Path(self.env["LOG"])
+        self.log.unlink(missing_ok=True)
+        return next(self.root.parent.glob(".fuselier/*/approved.json"))
+
+    def ran(self):
+        runs = self.log.read_text().split("\n") if self.log.exists() else []
+        self.log.unlink(missing_ok=True)
+        return sorted(line.strip() for line in runs if line.strip())
+
+    def other_clone(self):
+        other = self.root.parent / "other"
+        self.call("git", "clone", "-q", str(self.root), str(other))
+        for args in (["user.name", "Other"], ["user.email", "other@example.invalid"]):
+            self.call("git", "-C", str(other), "config", *args)
+        return other
+
+    def commit_in(self, other, name, text):
+        (other / name).write_text(text, encoding="utf-8")
+        self.call("git", "-C", str(other), "add", name)
+        self.call("git", "-C", str(other), "commit", "-qm", f"other {name}")
+
+    def assert_waits(self, output, skipped=""):
+        self.assertIn("fuselier: new checks from the Makefile change wait for review, because it came with a commit, "
+                      "pull or merge, not as your own uncommitted edit. The previously approved checks still run"
+                      + (f", except {skipped}" if skipped else "") + ". To review, run: ", output)
+        self.assertIn("checks.py' enable\n", output)
+        self.assertNotIn("fuselier: approved", output)
+
+    def test_own_staged_makefile_is_approved_and_run_at_commit(self):
+        approval = self.make_project()
+        self.stage("Makefile", "test:\n\ttrue\n")
+        output = self.git("commit", "-m", "make")
+        self.assertIn("fuselier: approved new checks from your Makefile change: make -f Makefile test\n", output)
+        self.assertEqual(self.ran(), ["-f Makefile test"])
+        self.assertIn([".", "make", ["make", "-f", "Makefile", "test"]], json.loads(approval.read_text())["checks"])
+        self.assertNotIn("fuselier: approved", self.git("commit", "--allow-empty", "-m", "again"))
+        self.stage("fail", "")
+        self.assertIn("'make' failed (1)", self.git("commit", "-m", "fails", ok=False))
+        self.stage("Makefile", "test:\n\ttrue\nlint:\n\ttrue\n")
+        output = self.git("commit", "-m", "fails", ok=False)
+        self.assertIn("fuselier: approved new checks from your Makefile change: make -f Makefile lint\n", output)
+        self.git("rm", "-q", "--cached", "fail")
+        (self.root / "fail").unlink()
+        self.stage("Makefile", "test:\n\ttrue\nlint:\n\techo lint\n")
+        self.ran()
+        output = self.git("commit", "-m", "fixed")
+        self.assertIn("fuselier: approved your Makefile change. The approved checks stay the same.\n", output)
+        self.assertEqual(self.ran(), ["-f Makefile lint", "-f Makefile test"])
+
+    def test_first_commit_with_a_new_makefile_is_approved(self):
+        self.make_project(commit=False)
+        self.stage("Makefile", "test:\n\ttrue\n")
+        output = self.git("commit", "-m", "first")
+        self.assertIn("fuselier: approved new checks from your Makefile change: make -f Makefile test\n", output)
+        self.assertEqual(self.ran(), ["-f Makefile test"])
+
+    def test_own_working_makefile_is_approved_for_the_completion_check(self):
+        approval = self.make_project(dev=True)
+        before = approval.read_bytes()
+        runner = approval.with_name("checks.py")
+        (self.root / "Makefile").write_text("test:\n\ttrue\n", encoding="utf-8")
+        event = dict(cwd=str(self.root), hook_event_name="Stop", stop_hook_active=False)
+        response = json.loads(self.call(sys.executable, "-I", "-S", runner, "stop", answer=json.dumps(event)))
+        self.assertEqual(response, {"systemMessage": "fuselier: approved new checks from your Makefile change: "
+                                                     "make -f Makefile test"})
+        self.assertEqual(self.ran(), ["-f Makefile test"])
+        self.assertEqual(approval.read_bytes(), before)
+        (self.root / "fail").write_text("")
+        self.assertIn("'make' failed (1)", self.cli("work", ok=False))
+        (self.root / "fail").unlink()
+        self.git("add", "Makefile")
+        self.assertIn("fuselier: approved new checks from your Makefile change", self.git("commit", "-m", "make"))
+        self.assertNotIn("fuselier: approved", self.cli("work"))
+
+    def test_fast_forward_pull_and_a_local_edit_wait_for_review(self):
+        approval = self.make_project("test:\n\ttrue\n")
+        before = approval.read_bytes()
+        other = self.other_clone()
+        self.commit_in(other, "Makefile", "test:\n\ttrue\nlint:\n\ttrue\n")
+        self.git("pull", "-q", "--ff-only", str(other), "HEAD")
+        self.stage("notes.txt", "pulled\n")
+        self.assert_waits(self.git("commit", "-m", "after pull"), "make -f Makefile test")
+        self.assertEqual(self.ran(), [])
+        self.stage("Makefile", "test:\n\ttrue\nlint:\n\ttrue\ndocs-lint:\n\ttrue\n")
+        self.assert_waits(self.git("commit", "-m", "edited"), "make -f Makefile test")
+        self.assertEqual(self.ran(), [])
+        self.assertEqual(approval.read_bytes(), before)
+
+    def test_merge_in_progress_and_a_merge_pull_wait_for_review(self):
+        approval = self.make_project()
+        before = approval.read_bytes()
+        other = self.other_clone()
+        self.commit_in(other, "notes.txt", "theirs\n")
+        self.commit_in(other, "Makefile", "test:\n\ttrue\n")
+        self.stage("notes.txt", "ours\n")
+        self.git("commit", "-qm", "ours")
+        self.git("pull", "-q", "--no-rebase", str(other), "HEAD", ok=False)
+        self.stage("notes.txt", "both\n")
+        self.assert_waits(self.git("commit", "--no-edit"))
+        self.assertEqual(self.ran(), [])
+        self.commit_in(other, "Makefile", "test:\n\ttrue\nlint:\n\ttrue\n")
+        self.stage("local.txt", "local\n")
+        self.git("commit", "-qm", "local")
+        self.git("pull", "-q", "--no-rebase", "--no-edit", str(other), "HEAD")
+        self.stage("local.txt", "after merge\n")
+        self.assert_waits(self.git("commit", "-m", "after merge"))
+        self.assertEqual(approval.read_bytes(), before)
+
+    def test_watch_continues_after_a_commit_approves_a_makefile(self):
+        self.make_project(dev=True)
+        watch = subprocess.Popen([sys.executable, "-I", "-S", self.tool, "watch"], cwd=self.root, env=self.env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+        self.addCleanup(watch.stdout.close)
+        self.addCleanup(watch.wait)
+        self.addCleanup(watch.kill)
+        lines = []
+        reader = threading.Thread(target=lambda: lines.extend(watch.stdout), daemon=True)
+        reader.start()
+
+        def seen(text):
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline and not any(text in line for line in lines):
+                time.sleep(0.2)
+            return any(text in line for line in lines)
+
+        self.assertTrue(seen("Watching working files"), lines)
+        self.stage("Makefile", "test:\n\ttrue\n")
+        self.assertIn("fuselier: approved new checks", self.git("commit", "-m", "make"))
+        self.assertTrue(seen("fuselier: watching with the updated approval."), lines)
+        (self.root / "code.c").write_text("int x;\n")
+        self.assertTrue(seen("project command(s) exited successfully"), lines)
+        self.assertIsNone(watch.poll(), lines)
+
+    def conflicting_branch(self):
+        branch = self.git("branch", "--show-current").strip()
+        self.git("checkout", "-qb", "side")
+        self.stage("notes.txt", "side\n")
+        self.stage("Makefile", "test:\n\ttrue\n")
+        self.git("commit", "-qm", "side", "--no-verify")
+        self.git("checkout", "-q", branch)
+        self.stage("notes.txt", "main\n")
+        self.git("commit", "-qm", "main")
+        return branch
+
+    def test_rebase_in_progress_waits_for_review(self):
+        self.make_project()
+        branch = self.conflicting_branch()
+        self.git("checkout", "-q", "side")
+        self.git("rebase", branch, ok=False)
+        self.stage("notes.txt", "both\n")
+        self.stage("Makefile", "test:\n\ttrue\nlint:\n\ttrue\n")
+        self.assert_waits(self.cli("check"))
+        self.assertEqual(self.ran(), [])
+
+    def test_cherry_pick_waits_for_review(self):
+        self.make_project()
+        self.conflicting_branch()
+        self.git("cherry-pick", "side", ok=False)
+        self.stage("notes.txt", "both\n")
+        self.assert_waits(self.git("commit", "--no-edit"))
+        self.assertEqual(self.ran(), [])
+
+    def test_auto_approval_keeps_the_existing_approval_rather_than_drop_a_check(self):
+        manual = [".", "*.txt", sys.executable, "-c", "open('ran-manual', 'w')"]
+        approval = self.make_project("test:\n\ttrue\nlint:\n\ttrue\n", manual)
+        before = approval.read_bytes()
+        self.stage("Makefile", "test:\n\ttrue\n")
+        self.stage("notes.txt", "changed\n")
+        output = self.git("commit", "-m", "drop lint")
+        self.assertIn("fuselier: new checks from your Makefile change wait for review, because approving it would drop "
+                      "the check make -f Makefile lint. The previously approved checks still run, except "
+                      "make -f Makefile lint and make -f Makefile test. To review, run: ", output)
+        self.assertIn("ran-manual", output)
+        self.assertEqual(self.ran(), [])
+        self.assertEqual({key: value for key, value in json.loads(approval.read_text()).items() if key != "trusted"},
+                         json.loads(before))
+        self.assertIn("your Makefile change wait for review", self.git("commit", "--allow-empty", "-m", "still own"))
+        self.stage("Makefile", "test:\n\ttrue\nlint:\n\ttrue\ntypecheck:\n\ttrue\n")
+        output = self.git("commit", "-m", "add typecheck")
+        self.assertIn("fuselier: approved new checks from your Makefile change: make -f Makefile typecheck\n", output)
+        self.assertIn([".", "manual:*.txt", manual[2:]], json.loads(approval.read_text())["checks"])
 
 
 class Installer(unittest.TestCase):
@@ -803,16 +1002,19 @@ class Installer(unittest.TestCase):
                 self.assertIn("Verified Python 3.11+", self.run_installer("\n1\n", "--customize"))
                 self.assertEqual(log.read_text(), (policy or "-") + "\n")
 
+    def one_liner_rerun(self):
+        raw = "https://raw.githubusercontent.com/dimitritholen/fuselier/main/install"
+        return (f"irm {raw}.ps1 | iex" if os.name == "nt" else
+                f"curl -fsSL {raw}.sh | sh" if shutil.which("curl", path=self.env["PATH"]) else
+                f"wget -q --no-hsts -O- {raw}.sh | sh" if "--no-hsts" in subprocess.run(
+                    [shutil.which("wget", path=self.env["PATH"]), "--help"], stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, text=True).stdout
+                else f"wget -qO- {raw}.sh | sh")
+
     def test_downloaded_copy_prints_the_one_liner(self):
         self.env["FUSELIER_ARCHIVE_REF"] = "main"
         output = self.run_installer("\n1\n\n\n\n")
-        raw = "https://raw.githubusercontent.com/dimitritholen/fuselier/main/install"
-        rerun = (f"irm {raw}.ps1 | iex" if os.name == "nt" else
-                 f"curl -fsSL {raw}.sh | sh" if shutil.which("curl", path=self.env["PATH"]) else
-                 f"wget -q --no-hsts -O- {raw}.sh | sh" if "--no-hsts" in subprocess.run(
-                     [shutil.which("wget", path=self.env["PATH"]), "--help"], stdout=subprocess.PIPE,
-                     stderr=subprocess.STDOUT, text=True).stdout
-                 else f"wget -qO- {raw}.sh | sh")
+        rerun = self.one_liner_rerun()
         self.assertIn(f"\n  {rerun}\n", output)
         self.assertIn("from GitHub (main), in a temporary folder removed after setup", output)
         self.assertNotIn("Checking fuselier origin", output)
@@ -825,6 +1027,22 @@ class Installer(unittest.TestCase):
                                 encoding="utf-8", errors="replace", cwd=self.home)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("--tools needs a fuselier clone.", result.stdout + result.stderr)
+
+    def test_waiting_review_names_the_installer_that_set_up_the_project(self):
+        clone = f"& '{self.source / 'install.ps1'}'" if os.name == "nt" else f"sh '{self.source / 'install.sh'}'"
+        for ref, rerun in (("", clone), ("main", self.one_liner_rerun())):
+            with self.subTest(ref=ref):
+                self.env["FUSELIER_ARCHIVE_REF"] = ref
+                project = self.project(name=f"project {ref or 'clone'}")
+                self.run_installer("\n\n\n", cwd=project)
+                self.stage(project, "Makefile", "test:\n\ttrue\n")
+                git = ["git", "-C", str(project), "commit", "-qm"]
+                subprocess.run([*git, "make", "--no-verify"], check=True, env=self.env)
+                self.stage(project, "notes.txt", "changed\n")
+                result = subprocess.run([*git, "notes"], env=self.env, capture_output=True, text=True, encoding="utf-8")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("fuselier: new checks from the Makefile change wait for review", result.stderr)
+                self.assertIn(f". To review, run: {rerun}\n", result.stderr)
 
     def snapshot(self, *folders):
         return {path: path.read_bytes() if path.is_file() else None for folder in folders for path in folder.rglob("*")

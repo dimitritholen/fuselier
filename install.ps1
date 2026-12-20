@@ -625,6 +625,15 @@ function ConvertTo-FuselierCd([string]$Path) { "Set-Location -LiteralPath $(Conv
 
 function ConvertTo-FuselierShellQuote([string]$Text) { "'$($Text.Replace("'", "'\''"))'" }
 
+$rerun = "& $(ConvertTo-FuselierQuote "$PSScriptRoot\install.ps1")"
+$rerunCustomize = "$rerun --customize"
+if ($downloaded) {
+    $raw = 'https://raw.githubusercontent.com/dimitritholen/fuselier/main/install.ps1'
+    $rerun = "irm $raw | iex"
+    $rerunCustomize = "& ([scriptblock]::Create((irm $raw))) --customize"
+}
+$env:FUSELIER_REVIEW = $rerun
+
 function ConvertTo-FuselierShort([string]$Path) {
     if ($Path.StartsWith("$profileHome\", [StringComparison]::OrdinalIgnoreCase)) { return '~' + $Path.Substring($profileHome.Length) }
     $Path
@@ -861,13 +870,6 @@ if ($action -eq 'Install' -and !$customize) {
     $left = [Collections.Generic.List[object]]::new()
     $finished = [Collections.Generic.List[string]]::new()
     $covered = $false
-    $rerun = "& $(ConvertTo-FuselierQuote "$PSScriptRoot\install.ps1")"
-    $rerunCustomize = "$rerun --customize"
-    if ($downloaded) {
-        $raw = 'https://raw.githubusercontent.com/dimitritholen/fuselier/main/install.ps1'
-        $rerun = "irm $raw | iex"
-        $rerunCustomize = "& ([scriptblock]::Create((irm $raw))) --customize"
-    }
     $clients = @()
     $agents = @()
     foreach ($i in @($picks)) {

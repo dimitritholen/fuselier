@@ -439,15 +439,9 @@ def scan(state, files, missing=None):
                 if name == "ruff" and (path := external(name)):
                     print(f"  {reason} on PATH: {path!r}")
                     continue
-                if name == "pytest":
-                    prefix = Path(sys.executable).parent.parent
-                    if not (prefix / "pyvenv.cfg").is_file():
-                        prefix = Path(sys.prefix)
-                    site = "Lib" if WINDOWS else f"lib/python{sys.version_info.major}.{sys.version_info.minor}"
-                    module = prefix / site / "site-packages/pytest/__main__.py"
-                    if module.is_file():
-                        print(f"  {reason} module found for {sys.executable!r}; import untested.")
-                        continue
+                if name == "pytest" and q.pytest_module():
+                    print(f"  {reason} module found for {sys.executable!r}; import untested.")
+                    continue
                 spec = python_spec(folder, files, name)
                 if not spec:
                     print(f"  {reason}: manual install with project constraints/lock.")
@@ -900,9 +894,7 @@ def kept_options(old, state, checks):
                 options.extend(["--format", tool, directory])
             else:
                 lost.append(f"the {tool} repair")
-    for folder, kind, argv in old["checks"]:
-        if not any([folder, kind, argv[1:]] == [f, k, a[1:]] for f, k, a in checks):
-            lost.append(f"the check {shlex.join(argv)}")
+    lost.extend(f"the check {shlex.join(argv)}" for _, _, argv in q.dropped(old["checks"], checks))
     return options, lost
 
 
