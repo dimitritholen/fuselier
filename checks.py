@@ -3,10 +3,11 @@
 import argparse
 import ast
 import codecs
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
 import difflib
 import fnmatch
 import hashlib
+import io
 import json
 import locale
 import os
@@ -36,7 +37,13 @@ JS = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".sv
 PY = {".py", ".pyi"}
 RULES = {".py": "Python syntax", ".json": "duplicate JSON keys"}
 FORMATTERS = {"gofmt": (".go", []), "shfmt": (".sh", ["-ln", "posix"])}
+JS_TOOLS = {"eslint": "eslint", "tsc": "typescript", "jest": "jest", "vitest": "vitest",
+            "prettier": "prettier", "biome": "@biomejs/biome", "mocha": "mocha",
+            "markdownlint": "markdownlint-cli"}
 P = PurePosixPath
+OPERATIONS = ("MERGE_HEAD", "REBASE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD", "SQUASH_MSG")
+BLOBS = {}
+ADVICE = {"command": None, "given": False}
 SHELL_SPECIAL = set("\"$`\\'%!^&|<>();,=#@{}[]*?~\u2018\u2019\u201a\u201b\u201c\u201d\u201e\u2013\u2014\u2015")
 
 
@@ -69,11 +76,16 @@ def fail(message):
     sys.exit(f"fuselier: {message}")
 
 
+def advice():
+    ADVICE["given"] = True
+    return ADVICE["command"] or f"{cli_command()} enable"
+
+
 def executable(name):
     tool = shutil.which(name)
     if (not tool or not Path(tool).is_absolute() or Path(tool).is_relative_to(Path.cwd())
             or Path(tool).resolve().is_relative_to(Path.cwd())):
-        fail(f"need {name!r} from PATH outside the checkout. Check PATH or review with enable, then retry.")
+        fail(f"need {name!r} from PATH outside the checkout. Check PATH, then retry. To review checks, run: {advice()}")
     return tool
 
 
@@ -104,9 +116,10 @@ def is_config(path):
 
 
 def manifest(files, path):
-    if not files[path][0].startswith("100"):
+    mode, oid = files[path]
+    if not mode.startswith("100"):
         fail(f"expected a regular file for {str(path)!r}.")
-    return git("cat-file", "blob", files[path][1]).decode("utf-8-sig")
+    return (BLOBS[oid] if oid in BLOBS else git("cat-file", "blob", oid)).decode("utf-8-sig")
 
 
 def package_roots(folder, packages):
@@ -184,18 +197,26 @@ def configured(home):
                 yield marker.parent.name, str(binary)
 
 
-def review(files, state, guided=False, quiet=False, planned=()):
-    packages = {p.parent: json.loads(manifest(files, p)) for p in files if p.name == "package.json"}
-    choices = []
-    bins = {}
-    jobs = list(discover(files, packages))
+def installed_tools(files, state, planned=(), known=None):
     folders = {p.parent for p in files if p.name in MANIFESTS | {"requirements.txt"}} | {P(".")}
     homes = {d: tool_home(state, d, files) for d in sorted(folders)}
     installed = {d: dict(configured(home)) if (state / "tools").exists() else {} for d, home in homes.items()}
+    for d, tools in (known or {}).items():
+        if d in installed:
+            installed[d] = dict(sorted({**tools, **installed[d]}.items()))
     for dest, binary in planned:
         for d, home in homes.items():
             if dest.parent == home:
                 installed[d] = dict(sorted({**installed[d], dest.name: str(dest / binary)}.items()))
+    return installed
+
+
+def review(files, state, guided=False, quiet=False, planned=(), known=None):
+    packages = {p.parent: json.loads(manifest(files, p)) for p in files if p.name == "package.json"}
+    choices = []
+    bins = {}
+    jobs = list(discover(files, packages))
+    installed = installed_tools(files, state, planned, known)
     for folder, tools in installed.items():
         scripts = packages.get(folder, {}).get("scripts", {})
         for name, tool in tools.items():
@@ -262,7 +283,304 @@ def review(files, state, guided=False, quiet=False, planned=()):
     return choices, bins
 
 
-def applicable(files, changed, choices):
+def pytest_module():
+    prefix = Path(sys.executable).parent.parent
+    if not (prefix / "pyvenv.cfg").is_file():
+        prefix = Path(sys.prefix)
+    site = "Lib" if os.name == "nt" else f"lib/python{sys.version_info.major}.{sys.version_info.minor}"
+    return (prefix / site / "site-packages/pytest/__main__.py").is_file()
+
+
+def ready(argv):
+    if argv[0] == sys.executable and argv[1:3] == ["-m", "pytest"]:
+        return pytest_module()
+    try:
+        executable(argv[0])
+    except SystemExit:
+        return False
+    return True
+
+
+def tool_name(argv):
+    return "pytest" if argv[1:3] == ["-m", "pytest"] else Path(argv[0]).name
+
+
+def script_commands(scripts, task):
+    for key in ("pre" + task, task, "post" + task):
+        for part in re.split(r"&&|\|\||[;|]", scripts.get(key, "")):
+            if part.split():
+                yield key, part.split()[0]
+
+
+def unavailable(check, packages, installed):
+    folder, _, argv = check
+    names = [] if ready(argv) else [tool_name(argv)]
+    if argv[0] in LOCKS.values():
+        if argv[0] != "bun" and not ready(["node"]):
+            names.append("node")
+        tools = installed.get(P(folder), {})
+        names += [name for _, name in script_commands(packages.get(P(folder), {}).get("scripts", {}), argv[-1])
+                  if name in JS_TOOLS and name not in tools and not ready([name])]
+    return names
+
+
+def command_id(argv):
+    return [os.path.normcase(os.path.normpath(argv[0])) if os.path.isabs(argv[0]) else argv[0], *argv[1:]]
+
+
+def same(check, other):
+    return check[:2] == other[:2] and command_id(check[2]) == command_id(other[2])
+
+
+def private_tools(state, checks, bins):
+    root = state / "tools"
+    paths = {}
+    for folder, _, argv in checks:
+        paths.setdefault(P(folder), set()).add(Path(argv[0]))
+    for folder, dirs in bins.items():
+        paths.setdefault(P(folder), set()).update(map(Path, dirs))
+    known = {}
+    for folder, candidates in paths.items():
+        for path in candidates:
+            if path.is_relative_to(root) and len(path.relative_to(root).parts) > 1:
+                for name, binary in configured(root / path.relative_to(root).parts[0]):
+                    if path in (Path(binary), Path(binary).parent):
+                        known.setdefault(folder, {})[name] = binary
+    return known
+
+
+def declared(check):
+    folder, kind, argv = check
+    names = ({"Makefile"} if Path(argv[0]).stem in ("make", "gmake") else
+             {"package.json"} if argv[0] in LOCKS.values() or kind == "js" else
+             {"ruff": {"pyproject.toml", "ruff.toml", ".ruff.toml"}, "pytest": {"pyproject.toml", "pytest.ini", "pytest.toml"},
+              "go": {"go.mod"}}.get(kind, set()))
+    return {str(P(folder) / name) for name in names}
+
+
+def identity(check):
+    folder, kind, argv = check
+    stem = Path(argv[0]).stem
+    named = stem in ("make", "gmake") or stem in LOCKS.values()
+    return [folder, kind, argv[-1] if named else kind if kind in ("ruff", "pytest", "go") else stem]
+
+
+def show(check):
+    folder, _, argv = check
+    return shlex.join(argv) + ("" if folder == "." else f" in {folder}/")
+
+
+def plain(name):
+    return name if not re.search(r"[\x00-\x1f\x7f-\x9f]", name) else repr(name)
+
+
+def listing(items):
+    items = list(items)
+    if len(items) > 3:
+        items = [*items[:2], f"{len(items) - 2} more"]
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def revision(name):
+    result = subprocess.run([executable("git"), "-c", "core.fsmonitor=false", "rev-parse", "-q", "--verify",
+                             name + "^{commit}"], capture_output=True)
+    return result.stdout.strip() if not result.returncode else None
+
+
+def versions(commit, names):
+    found = dict.fromkeys(names, "")
+    for entry in git("--literal-pathspecs", "ls-tree", "-z", commit, "--", *names).split(b"\0"):
+        if entry:
+            meta, name = entry.split(b"\t", 1)
+            found[os.fsdecode(name)] = meta.split()[2].decode()
+    return found
+
+
+def reviewed(approval, name):
+    return {approval["configs"].get(name, [None, ""])[1], *approval.get("trusted", {}).get(name, []),
+            *approval.get("reviewed", {}).get(name, [])}
+
+
+def baseline(old, configs):
+    old = old or {}
+    names = sorted(configs.keys() | old.get("configs", {}).keys())
+    head = revision("HEAD")
+    absent = versions(head, names) if head and names else dict.fromkeys(names, "")
+    trusted = {name: [*old.get("trusted", {}).get(name, []), *old["configs"][name][1:]] if name in old.get("configs", {})
+               else old.get("trusted", {}).get(name, []) for name in names}
+    shown = {name: [*old.get("reviewed", {}).get(name, []), *configs.get(name, [None])[1:],
+                    *([""] if name in configs and not absent[name] else [])] for name in names}
+    return ({name: list(dict.fromkeys(items))[-16:] for name, items in trusted.items() if items},
+            {name: list(dict.fromkeys(items)) for name, items in shown.items() if items})
+
+
+def removed(head, name):
+    return bool(git("--literal-pathspecs", "log", "-1", "--format=%H", head, "--", name).strip())
+
+
+def incoming(approval, current):
+    names = [os.fsdecode(line) for line in git("rev-parse", *(arg for name in OPERATIONS for arg in ("--git-path", name))).splitlines()]
+    if any(Path(name).exists() for name in names):
+        return set(current)
+    head = revision("HEAD")
+    if not head:
+        return set()
+    known = {name: reviewed(approval, name) for name in current}
+    base = versions(head, list(current))
+    foreign = {name for name, oid in base.items() if oid not in known[name]
+               or not oid and approval["configs"].get(name) and removed(head, name)}
+    for depth in (["-n", "64"], []):
+        moves = [line.split(b"\0", 1) for line in subprocess.run(
+            [executable("git"), "-c", "core.fsmonitor=false", "log", "-g", *depth, "--format=%H%x00%gs", "HEAD"],
+            capture_output=True).stdout.splitlines()]
+        if len({oid for oid, _ in moves}) > 1 or len(moves) < 64:
+            break
+    move = next(((newer, older) for newer, older in zip(moves, moves[1:]) if newer[0] != older[0]), None)
+    prior = move[1][0] if move and move[0][1].startswith(b"reset:") else None
+    if prior and prior != head and subprocess.run([executable("git"), "merge-base", "--is-ancestor", prior, head]).returncode:
+        foreign.update(name for name, oid in versions(prior, list(current)).items()
+                       if oid != base[name] and oid not in known[name])
+    return foreign
+
+
+def remember(approval, names, entries):
+    trusted = dict(approval.get("trusted", {}))
+    for name in names:
+        oid = entries.get(name, [None, ""])[1]
+        trusted[name] = [*(item for item in trusted.get(name, []) if item != oid), oid][-16:]
+    return trusted
+
+
+def restore(files, pending):
+    view = {path: entry for path, entry in files.items() if str(path) not in pending}
+    view.update({P(name): tuple(entry) for name, entry in pending.items() if entry})
+    return view
+
+
+def unreadable(files, names):
+    problems = {}
+    for name in names:
+        path = P(name)
+        if path in files and path.name in ("package.json", "pyproject.toml", "Makefile"):
+            try:
+                text = manifest(files, path)
+                if path.name == "package.json":
+                    shape(json.loads(text))
+                elif path.suffix == ".toml" and not isinstance(tomllib.loads(text).get("tool", {}), dict):
+                    raise ValueError("tool is not a table")
+            except ValueError as error:
+                problems[name] = str(error).splitlines()[0][:80]
+    return problems
+
+
+def shape(package):
+    if not isinstance(package, dict):
+        raise ValueError("expected an object")
+    scripts = package.get("scripts", {})
+    if not isinstance(scripts, dict) or not all(isinstance(value, str) for value in scripts.values()):
+        raise ValueError("scripts must map names to command strings")
+    if not isinstance(package.get("packageManager", ""), str):
+        raise ValueError("packageManager must be a string")
+    workspaces = package.get("workspaces", [])
+    if isinstance(workspaces, dict):
+        workspaces = workspaces.get("packages", [])
+    if not isinstance(workspaces, list) or not all(isinstance(item, str) for item in workspaces):
+        raise ValueError("workspaces must be a list of strings")
+
+
+def selection(files, state, previous, known):
+    with redirect_stdout(io.StringIO()):
+        found, bins = review(files, state, quiet=True, known=known)
+    checks = [next((check for check in previous if same(check, item)), item) for item in found]
+    return checks, bins
+
+
+def reconcile(old, files, configs, current, state, save=None):
+    previous, approved = old["checks"], old["configs"]
+    foreign = incoming(old, current)
+    own = [name for name in current if name not in foreign]
+    pending = {name: approved.get(name) for name in foreign}
+    broken = unreadable(restore(files, pending), own)
+    pending.update((name, approved.get(name)) for name in broken)
+    own = [name for name in own if name not in broken]
+    lost = missing = ()
+    if absent := [name for name, entry in pending.items() if entry and subprocess.run(
+            [executable("git"), "cat-file", "-e", entry[1]], capture_output=True).returncode]:
+        print(f"fuselier: new checks wait for review because the approved {listing(map(plain, absent))} is no longer "
+              f"in Git, so no project checks ran. To review, run: {advice()}", flush=True)
+        return dict(old, checks=[]), pending
+    known = private_tools(state, previous, old.get("bins", {}))
+    view = restore(files, pending)
+    checks, bins = selection(view, state, previous, known)
+    approved_view = restore(files, {name: approved.get(name) for name in current})
+    try:
+        before = {p.parent: json.loads(manifest(approved_view, p)) for p in approved_view if p.name == "package.json"}
+    except (ValueError, KeyError, subprocess.CalledProcessError, SystemExit):
+        before = {}
+    checks = [check for check in checks if identity(check) not in old.get("skipped", [])]
+    checks += [check for check in previous if check[1].startswith("manual:") and check not in checks]
+    update, trusted, needs, approval = {}, old.get("trusted", {}), {}, None
+    if own:
+        lost = [check for check in previous if not any(same(check, item) for item in checks)]
+        packages = {p.parent: json.loads(manifest(view, p)) for p in view if p.name == "package.json"}
+        installed = installed_tools(view, state, known=known)
+        for check in checks:
+            names = unavailable(check, packages, installed)
+            if check in previous:
+                required = {name for _, name in script_commands(before.get(P(check[0]), {}).get("scripts", {}),
+                                                                 check[2][-1])}
+                names = [name for name in names if name not in (tool_name(check[2]), "node") and name not in required]
+            if names:
+                needs[id(check)] = names
+        missing = sorted({name for names in needs.values() for name in names})
+        if not lost and not missing:
+            update = dict(configs={**{name: entry for name, entry in configs.items() if name not in pending},
+                                   **{name: entry for name, entry in approved.items() if name in pending}},
+                          checks=checks, bins=bins)
+            trusted = remember(old, own, approved)
+            added = [show(check) for check in checks if check not in previous]
+            names = listing(map(plain, own))
+            approval = (f"fuselier: approved new checks from your {names} change: {', '.join(added)}" if added else
+                        f"fuselier: approved your {names} change. The approved checks stay the same.")
+            run = checks
+        else:
+            run = [check for check in checks if check in previous and id(check) not in needs]
+    else:
+        run = previous
+    if own and (lost or missing) or broken:
+        trusted = remember(dict(old, trusted=trusted), [*(own if lost or missing else ()), *broken], configs)
+    if save and (update or trusted != old.get("trusted", {})):
+        save(dict(old, **update, trusted=trusted))
+    if approval:
+        print(approval, flush=True)
+    reasons = []
+    if foreign:
+        reasons.append(f"the {listing(map(plain, sorted(foreign)))} change is not your own edit of a version you "
+                       "reviewed (it may have come with a commit, pull or merge)")
+    if own and lost:
+        reasons.append(f"approving your {listing(map(plain, own))} change would drop "
+                       + listing(f"the check {show(check)}" for check in lost))
+    elif own and missing:
+        blamed = sorted({name for check in checks if id(check) in needs for name in declared(check) & set(own)}) or own
+        reasons.append(f"your {listing(map(plain, blamed))} change needs {listing(missing)}, which "
+                       f"{'is' if len(missing) == 1 else 'are'} not installed. fuselier approves it on the next check "
+                       f"once {'it is' if len(missing) == 1 else 'they are'} on PATH")
+    if broken:
+        reasons.append("fuselier cannot read your " + listing(f"{plain(name)} ({error})" for name, error in broken.items()))
+    if reasons:
+        tail = (f" To review, run: {advice()}" if foreign or lost or missing else " Fix the file and commit again.")
+        kept = sorted(name for name, entry in pending.items() if entry)
+        left = sorted(name for name, entry in pending.items() if not entry)
+        skipped = [check for check in previous if check not in run]
+        print("fuselier: new checks wait for review because " + "; ".join(reasons) + ". The approved checks still run"
+              + " and".join([*([f" with the approved {listing(map(plain, kept))}"] if kept else []),
+                              *([f" without the new {listing(map(plain, left))}"] if left else [])])
+              + (f", except {listing(map(show, skipped))}" if skipped else "") + "." + tail, flush=True)
+    return dict(old, checks=run), pending
+
+
+def applicable(files, changed, approval):
+    choices = approval["checks"]
     roots = {p.parent for p in files if p.name in MANIFESTS}
     python_roots = {P(d) for d, kind, _ in choices if kind in ("ruff", "pytest")}
 
@@ -326,7 +644,7 @@ def applicable(files, changed, choices):
             jobs[target, tuple(argv)] = min(hits)
     if changed - covered:
         print(f"fuselier: no selected project check covers {len(changed - covered)} path(s), "
-              f"including {str(min(changed - covered))!r}. Use enable to review coverage.")
+              f"including {str(min(changed - covered))!r}." + ("" if ADVICE["given"] else f" To review coverage, run: {advice()}"))
     return jobs, covered
 
 
@@ -336,7 +654,7 @@ def export_index(files, dest):
             for path, (mode, oid) in files.items():
                 target = dest / path
                 if not mode.startswith("100"):
-                    fail(f"cannot reproduce link or submodule {str(path)!r} safely. Review checks with enable.")
+                    fail(f"cannot copy link or submodule {str(path)!r} into the check snapshot. To review checks, run: {advice()}")
                 if not target.is_relative_to(dest) or ".." in target.parts:
                     fail(f"unsafe index path {str(path)!r}")
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -365,7 +683,7 @@ def check_environment():
     return env
 
 
-def run(jobs, dest, retry, bins):
+def run(jobs, dest, retry, bins, restored=()):
     if not jobs:
         print("fuselier: built-in only. No applicable project checks ran.")
         return
@@ -382,9 +700,12 @@ def run(jobs, dest, retry, bins):
         except subprocess.TimeoutExpired:
             fail(f"{argv[0]!r} exceeded the 80 second development budget. Review this check and retry.")
         if result.returncode:
-            advice = "Fix, stage the corrected files and retry check" if retry == "check" else "Fix and retry work"
-            print(f"fuselier: {argv[0]!r} failed ({result.returncode}). {advice}.",
+            hint = "Fix, stage the corrected files and retry check" if retry == "check" else "Fix and retry work"
+            print(f"fuselier: {argv[0]!r} failed ({result.returncode}). {hint}.",
                   file=sys.stderr)
+            if kept := sorted(name for name, entry in dict(restored).items() if entry):
+                print(f"fuselier: this check ran with the approved {listing(map(plain, kept))}, which may not match "
+                      f"the pulled code. To review the waiting changes, run: {advice()}", file=sys.stderr)
             if retry == "work":
                 print("fuselier: command output cannot establish a recurring cause. Add a focused regression test.",
                       file=sys.stderr)
@@ -580,8 +901,8 @@ def working_check(approval, store, history=None, retry=(), state=None):
     if not algorithm:
         algorithm = git("rev-parse", "--show-object-format").strip().decode()
     configs = {P(name): oid for name, (_, oid) in approval["configs"].items()}
-    if configs.keys() - files.keys():
-        fail("working configuration removed. Review and stage the change, then repeat setup with --dev.")
+    drift = configs.keys() - files.keys()
+    variants, overlay = {}, {}
     for path in files:
         data = Path(path).read_bytes()
         normalized = data.replace(b"\r\n", b"\n") if b"\0" not in data else data
@@ -590,7 +911,9 @@ def working_check(approval, store, history=None, retry=(), state=None):
         if normalized != data:
             ids.add(blob_id(normalized, algorithm))
         if is_config(path) and configs.get(path) not in ids:
-            fail(f"working configuration changed ({str(path)!r}). Review, stage and repeat setup with --dev.")
+            drift.add(path)
+            overlay[current[path]] = data
+            variants[str(path)] = ids
         if previous.get(path) not in ids:
             changed.add(path)
             if b"\0" not in data:
@@ -600,14 +923,29 @@ def working_check(approval, store, history=None, retry=(), state=None):
     if set(retry) - files.keys():
         fail("A file disappeared during repair. Review manually.")
     changed.update(retry)
-    jobs, covered = applicable(files, changed, approval["checks"])
-    snapshot = files if jobs else [p for p in changed if p in files and p.suffix in approval["learn"]]
+    pending = {}
+    if drift:
+        entries = {path: tuple(approval["configs"][str(path)]) if is_config(path) and path not in drift
+                   else ("100644", current[path]) for path in files}
+        BLOBS.update(overlay)
+        try:
+            approval, pending = reconcile(approval, entries, {str(p): list(entries[p]) for p in files if is_config(p)},
+                                          {str(p): variants.get(str(p), {""}) for p in drift}, store.parent)
+        finally:
+            BLOBS.clear()
+    restored = {P(name): entry for name, entry in pending.items()}
+    view = {**{path: info for path, info in files.items() if path not in restored},
+            **{path: entry for path, entry in restored.items() if entry}}
+    jobs, covered = applicable(view, changed, approval)
+    learnable = changed - restored.keys()
+    snapshot = view if jobs else [p for p in learnable if p in view and p.suffix in approval["learn"]]
     with tempfile.TemporaryDirectory(prefix="fuselier-work-") if jobs or snapshot else nullcontext() as tmp:
         dest = Path(tmp) if tmp else None
         directories = {dest}
         for path in snapshot:
-            data = Path(path).read_bytes()
-            if blob_id(data, algorithm) != current[path]:
+            if path in restored:
+                data = git("cat-file", "blob", restored[path][1])
+            elif blob_id(data := Path(path).read_bytes(), algorithm) != current[path]:
                 fail(f"{path}: changed while preparing checks. Retry work.")
             target = dest / path
             if target.parent not in directories:
@@ -615,12 +953,12 @@ def working_check(approval, store, history=None, retry=(), state=None):
                 directories.add(target.parent)
             with target.open("xb") as stream:
                 stream.write(data)
-            if files[path][3] & stat.S_IXUSR:
+            if (restored[path][0] == "100755") if path in restored else files[path][3] & stat.S_IXUSR:
                 target.chmod(0o700)
         if approval["learn"]:
-            saved, folders, resolved = regression_checks(store, approval["learn"], files, changed, dest, covered)
+            saved, folders, resolved = regression_checks(store, approval["learn"], view, learnable, dest, covered)
         repairs = {}
-        for path in sorted(changed & files.keys()):
+        for path in sorted(learnable & view.keys()):
             tool = approval["formatters"].get(str(path.parent), {}).get(path.suffix)
             if tool and (is_config(path) or path.name.lower().endswith(("_test.go", "_test.sh", ".test.sh"))
                          or path.name.lower().startswith("test")):
@@ -642,7 +980,7 @@ def working_check(approval, store, history=None, retry=(), state=None):
                 repairs[path] = original, fixed
                 (dest / path).write_bytes(fixed)
         if repairs:
-            run(jobs, dest, "work", approval.get("bins", {}))
+            run(jobs, dest, "work", approval.get("bins", {}), pending)
             for path, (_, fixed) in repairs.items():
                 if (dest / path).read_bytes() != fixed:
                     fail(f"{path}: project command changed the proposal. Review manually.")
@@ -653,7 +991,7 @@ def working_check(approval, store, history=None, retry=(), state=None):
             history.clear()
             history[head] = current
         print("fuselier: working files checked for conflict markers.")
-        run(jobs, dest, "work", approval.get("bins", {}))
+        run(jobs, dest, "work", approval.get("bins", {}), pending)
     if (head, files) != working_state():
         fail("working files changed during checks. Retry work on the latest edits.")
     if approval["learn"] and resolved:
@@ -663,8 +1001,8 @@ def working_check(approval, store, history=None, retry=(), state=None):
         for path, rule in resolved:
             if len(rule["fixed"]) == 2:
                 print(f"fuselier: learned {RULES[path.suffix]} check for {path.parent} after two verified corrections.")
-                siblings = {p for p in changed - covered if p.parent == path.parent and p.suffix == path.suffix}
-                regression_checks(store, approval["learn"], files, siblings, Path.cwd())
+                siblings = {p for p in learnable - covered if p.parent == path.parent and p.suffix == path.suffix}
+                regression_checks(store, approval["learn"], view, siblings, Path.cwd())
     if jobs:
         print(f"fuselier: {len(jobs)} project command(s) exited successfully.")
 
@@ -683,7 +1021,7 @@ def pi_extension(runner):
     const result = await pi.exec({json.dumps(sys.executable)}, {args}, {{ cwd: ctx.cwd, timeout: 90000 }})
     if (result.code === 0) {{
       for (const line of result.stdout.split("\\n")) {{
-        if (/^fuselier: (warning|learned|trimmed|formatted|no selected)/.test(line)) ctx.ui.notify(line, "info")
+        if (/^fuselier: (warning|learned|trimmed|formatted|no selected|approved|new checks)/.test(line)) ctx.ui.notify(line, "info")
       }}
       return
     }}
@@ -783,7 +1121,8 @@ def stop():
             if previous and last_failure(marker) == previous:
                 marker.unlink()
             notices = [line for line in output.splitlines() if
-                       line.startswith(("fuselier: learned", "fuselier: trimmed", "fuselier: formatted", "fuselier: no selected"))]
+                       line.startswith(("fuselier: learned", "fuselier: trimmed", "fuselier: formatted", "fuselier: no selected",
+                                        "fuselier: approved", "fuselier: new checks"))]
             if notices:
                 message = "\n".join(notices)[:1000]
                 if not google:
@@ -832,10 +1171,20 @@ def watch(receipt, approved, store, target, launcher_data):
     history = {}
     failed = False
     active = None
+    waited = 0
     print("Watching working files. Press Ctrl+C to stop.", flush=True)
     while True:
-        if receipt.read_bytes() != approved:
-            fail("approval changed. Review setup and restart watch.")
+        if (data := receipt.read_bytes()) != approved:
+            new, hook = json.loads(data), target.read_bytes()
+            if (new["runner"] != json.loads(approved)["runner"] or not new.get("dev")
+                    or hook != launcher(receipt.with_name("checks.py"), data)):
+                if waited < 5:
+                    waited += 1
+                    time.sleep(1)
+                    continue
+                fail("approval changed. Review setup and restart watch.")
+            approved, launcher_data, waited = data, hook, 0
+            print("fuselier: watching with the updated approval.", flush=True)
         mode, source = level(receipt.parent)
         if active != mode:
             active = mode
@@ -849,8 +1198,11 @@ def watch(receipt, approved, store, target, launcher_data):
             if current != working_state():
                 continue
             common = Path(os.fsdecode(git("rev-parse", "--git-common-dir").rstrip(b"\n"))).resolve()
-            if (registration(common) != receipt.parent or target.read_bytes() != launcher_data
-                    or receipt.read_bytes() != approved):
+            if receipt.read_bytes() != approved:
+                continue
+            if registration(common) != receipt.parent or target.read_bytes() != launcher_data:
+                if receipt.read_bytes() != approved:
+                    continue
                 fail("clone or approval changed. Review setup and restart watch.")
             try:
                 working_check(json.loads(approved), store, history, state=current)
@@ -1411,6 +1763,7 @@ def main(argv=None, confirm=None):
     hook = common / "hooks" / "pre-commit"
     manual = common / f"{brand}-pre-commit"
     target, old, old_data, old_runner, old_hook, old_extension = verified_install(runner, receipt, extension, hook, manual)
+    ADVICE["command"] = old and old.get("review")
     if action in ("learned", "forget"):
         if not old or not old.get("learn"):
             fail("learning is off. Review --dev with --learn-python or --learn-json.")
@@ -1438,9 +1791,9 @@ def main(argv=None, confirm=None):
         return
     if action in ("check", "work", "watch", "feedback"):
         if not old:
-            fail("no approval here. Run enable in a trusted clone to review staged checks.")
+            fail("no approval for this clone. Run the fuselier installer in this project to choose its checks.")
         if os.getenv("FUSELIER_APPROVAL", digest(old_data)) != digest(old_data):
-            fail("hook approval does not match this clone. Review with enable.")
+            fail(f"hook approval does not match this clone. To set up checks again, run: {advice()}")
         if digest(Path(__file__).read_bytes()) != old["runner"]:
             fail("runner changed. Review the new copy and rerun setup.")
         mode, source = level(state)
@@ -1450,7 +1803,9 @@ def main(argv=None, confirm=None):
             fail("Python version changed. Review setup again before using learned checks.")
         if action != "check":
             if not old.get("dev"):
-                fail("working files not approved. Review enable or manual with --dev.")
+                rerun = advice()
+                fail("development checks are not approved for this clone. To approve them, run: "
+                     + rerun + (" --dev" if rerun.endswith((" enable", " manual")) else ""))
             if action == "watch":
                 watch(receipt, old_data, store, target, old_hook)
             elif action == "feedback" and mode == "Balanced":
@@ -1483,18 +1838,28 @@ def main(argv=None, confirm=None):
     configs = {str(p): list(entry) for p, entry in files.items() if is_config(p)}
     if action == "check":
         if configs != old["configs"]:
-            changed = sorted(name for name in configs.keys() | old["configs"].keys()
-                             if configs.get(name) != old["configs"].get(name))
-            fail(f"staged project configuration changed ({changed[0]!r}). Review with enable or manual before retrying.")
+            def save(new):
+                if {str(p): list(entry) for p, entry in index().items() if is_config(p)} != configs:
+                    fail("staged configuration changed during review. Stage your changes and retry check.")
+                data = json.dumps(new, sort_keys=True).encode()
+                write(receipt, data, 0o600, old_data)
+                write(target, launcher(runner, data), 0o700, old_hook)
+
+            old, pending = reconcile(old, files, configs, {
+                name: {configs[name][1]} if name in configs else {""} for name in sorted(configs.keys() | old["configs"].keys())
+                if configs.get(name) != old["configs"].get(name)}, state, save)
+            view = restore(files, pending)
+        else:
+            view, pending = files, {}
         changed = set(paths(git("diff", "--cached", "--name-only", "--no-renames", "--no-ext-diff",
                                 "--no-textconv", "--ignore-submodules=none", "-z")))
         if old.get("learn"):
-            regression_checks(store, old["learn"], files, changed)
-        jobs, _ = applicable(files, changed, old["checks"])
+            regression_checks(store, old["learn"], view, {p for p in changed if str(p) not in pending})
+        jobs, _ = applicable(view, changed, old)
         with tempfile.TemporaryDirectory(prefix="fuselier-") as tmp:
             if jobs:
-                export_index(files, Path(tmp))
-            run(jobs, Path(tmp), "check", old.get("bins", {}))
+                export_index(view, Path(tmp))
+            run(jobs, Path(tmp), "check", old.get("bins", {}), pending)
             if jobs:
                 print(f"fuselier: {len(jobs)} project command(s) exited successfully.")
         return
@@ -1507,6 +1872,9 @@ def main(argv=None, confirm=None):
     if confirm is None:
         explain(state, common, target, previous, guided, old, args.dev, extension, old_extension)
     checks, bins = review(files, state, guided, quiet=confirm is not None)
+    with redirect_stdout(io.StringIO()):
+        detected, _ = review(files, state, quiet=True)
+    skipped = sorted({tuple(identity(check)) for check in detected if not any(same(check, item) for item in checks)})
     if learning:
         if not (old and old.get("learn")) and (store.exists() or store.is_symlink()):
             fail(f"preserving existing {store}.")
@@ -1527,6 +1895,9 @@ def main(argv=None, confirm=None):
         formatters.setdefault(str(folder), {})[suffix] = [tool, str(binary), digest(binary.read_bytes())]
         print(f"Approve {shlex.join([str(binary), *flags])} on changed *{suffix} files directly in {str(folder)!r}.")
     source = Path(__file__).read_bytes()
+    rerun = os.environ.get("FUSELIER_REVIEW", "") if guided else ""
+    if not rerun or re.search(r"[\x00-\x1f\x7f-\x9f]", rerun):
+        rerun = f"{cli_command()} {action}" + (" --dev" if args.dev else "")
     package = pi_extension(runner) if args.dev else None
     if package and old_extension is None and (marker.exists() or marker.is_symlink()):
         fail(f"preserving existing {marker}.")
@@ -1535,8 +1906,11 @@ def main(argv=None, confirm=None):
     data = json.dumps(dict(python=Path(sys.executable).as_posix(), runner=digest(source), levels=True, fuselier=True,
                            dev=digest(package) if package else None, fix=args.fix_python, formatters=formatters,
                            learn=learning, python_version=sys.version_info[:2] if args.learn_python else None,
-                           manual=target == manual, configs=configs, checks=checks, bins=bins), sort_keys=True).encode()
-    reset = old and old.get("learn") and old_data != data and load_learning(store)[0]
+                           manual=target == manual, configs=configs, checks=checks, bins=bins,
+                           skipped=[list(item) for item in skipped], **dict(zip(("trusted", "reviewed"), baseline(old, configs))),
+                           review=rerun), sort_keys=True).encode()
+    reset = (old and old.get("learn") and dict(old, trusted=None) != dict(json.loads(data), trusted=None)
+             and load_learning(store)[0])
     scope = "staged, unstaged and new nonignored" if args.dev else "staged"
     question = f"Allow these checks to run {scope} project code as you? Type yes: "
     if confirm is None:

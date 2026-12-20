@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 ANSI_PIPE = ("import runpy, sys\n"
@@ -249,7 +251,8 @@ class Checks(unittest.TestCase):
         self.assertIn("2 project command(s) exited successfully", self.cli("check"))
         self.assertIn("apps/b run lint", log.read_text().replace("\\", "/"))
         self.stage("apps/a/package.json", '{"scripts":{"test":"exit 2"}}')
-        self.assertIn("configuration changed", self.cli("check", ok=False))
+        self.assertIn("fuselier: approved your apps/a/package.json change. The approved checks stay the same.",
+                      self.cli("check"))
 
     def test_ownership(self):
         self.hook.write_text("#!/bin/sh\nexit 3\n")
@@ -315,7 +318,7 @@ class Checks(unittest.TestCase):
         self.assertEqual(feature.read_text(), "fixed")
         self.assertEqual((self.root / "README.md").read_text(), "docs  ")
         (self.root / "package.json").write_text("{}")
-        self.assertIn("configuration changed", self.cli("work", ok=False))
+        self.assertIn("fuselier: approved your package.json change. The approved checks stay the same.", self.cli("work"))
         self.assertEqual(before, index.read_bytes())
         self.cli("disable")
         self.assertFalse(runner.with_name("fuselier.ts").exists())
@@ -515,6 +518,659 @@ class Checks(unittest.TestCase):
         self.assertEqual(report.count(" -> "), 2)
         self.assertNotEqual(source.read_text(), text)
         self.assertEqual(unrelated.read_text(), text)
+
+    def make_project(self, makefile=None, manual=None, dev=False, commit=True, files=(), answer=None, options=()):
+        stub = self.root.parent / "stubs" / ("make.cmd" if os.name == "nt" else "make")
+        stub.parent.mkdir(exist_ok=True)
+        stub.write_bytes(b'@echo %*>> "%LOG%"\r\n@if exist fail exit /b 1\r\n' if os.name == "nt" else
+                         b'#!/bin/sh\necho "$*" >> "$LOG"\n[ ! -e fail ]\n')
+        stub.chmod(0o700)
+        self.env["PATH"] = str(stub.parent) + os.pathsep + self.env["PATH"]
+        self.stage("notes.txt", "notes\n")
+        if makefile:
+            self.stage("Makefile", makefile)
+        for name, text in files:
+            self.stage(name, text)
+        extra = json.dumps(manual) + "\n" if manual else ""
+        self.cli("enable", *(["--dev"] if dev else []), *options,
+                 answer=answer if answer is not None else ("\n" if makefile else "") + extra + "\nyes\n")
+        if commit:
+            self.git("commit", "-qm", "base")
+        self.log = Path(self.env["LOG"])
+        self.log.unlink(missing_ok=True)
+        return next(self.root.parent.glob(".fuselier/*/approved.json"))
+
+    def stub(self, name, posix, windows):
+        path = self.root.parent / "stubs" / (name + ".cmd" if os.name == "nt" else name)
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(windows if os.name == "nt" else b"#!/bin/sh\n" + posix)
+        path.chmod(0o700)
+
+    def ran(self):
+        runs = self.log.read_text().split("\n") if self.log.exists() else []
+        self.log.unlink(missing_ok=True)
+        return sorted(line.strip() for line in runs if line.strip())
+
+    def other_clone(self):
+        other = self.root.parent / "other"
+        self.call("git", "clone", "-q", str(self.root), str(other))
+        for args in (["user.name", "Other"], ["user.email", "other@example.invalid"]):
+            self.call("git", "-C", str(other), "config", *args)
+        return other
+
+    def commit_in(self, other, name, text):
+        (other / name).write_text(text, encoding="utf-8")
+        self.call("git", "-C", str(other), "add", name)
+        self.call("git", "-C", str(other), "commit", "-qm", f"other {name}")
+
+    def assert_waits(self, output, skipped="", added=False):
+        self.assertIn("fuselier: new checks wait for review because the Makefile change is not your own edit of a "
+                      "version you reviewed (it may have come with a commit, pull or merge). The approved checks still run "
+                      + ("without the new Makefile" if added else "with the approved Makefile")
+                      + (f", except {skipped}" if skipped else "") + ". To review, run: ", output)
+        self.assertIn("checks.py' enable", output)
+        self.assertNotIn("fuselier: approved", output)
+
+    def test_own_staged_makefile_is_approved_and_run_at_commit(self):
+        approval = self.make_project()
+        self.stage("Makefile", "test:\n\ttrue\n")
+        output = self.git("commit", "-m", "make")
+        self.assertIn("fuselier: approved new checks from your Makefile change: make -f Makefile test\n", output)
+        self.assertEqual(self.ran(), ["-f Makefile test"])
+        self.assertIn([".", "make", ["make", "-f", "Makefile", "test"]], json.loads(approval.read_text())["checks"])
+        self.assertNotIn("fuselier: approved", self.git("commit", "--allow-empty", "-m", "again"))
+        self.stage("fail", "")
+        self.assertIn("'make' failed (1)", self.git("commit", "-m", "fails", ok=False))
+        self.stage("Makefile", "test:\n\ttrue\nlint:\n\ttrue\n")
+        output = self.git("commit", "-m", "fails", ok=False)
+        self.assertIn("fuselier: approved new checks from your Makefile change: make -f Makefile lint\n", output)
+        self.git("rm", "-q", "--cached", "fail")
+        (self.root / "fail").unlink()
+        self.stage("Makefile", "test:\n\ttrue\nlint:\n\techo lint\n")
+        self.ran()
+        output = self.git("commit", "-m", "fixed")
+        self.assertIn("fuselier: approved your Makefile change. The approved checks stay the same.\n", output)
+        self.assertEqual(self.ran(), ["-f Makefile lint", "-f Makefile test"])
+
+    def test_first_commit_with_a_new_makefile_is_approved(self):
+        self.make_project(commit=False)
+        self.stage("Makefile", "test:\n\ttrue\n")
+        output = self.git("commit", "-m", "first")
+        self.assertIn("fuselier: approved new checks from your Makefile change: make -f Makefile test\n", output)
+        self.assertEqual(self.ran(), ["-f Makefile test"])
+
+    def test_own_working_makefile_is_approved_for_the_completion_check(self):
+        approval = self.make_project(dev=True)
+        before = approval.read_bytes()
+        runner = approval.with_name("checks.py")
+        (self.root / "Makefile").write_text("test:\n\ttrue\n", encoding="utf-8")
+        event = dict(cwd=str(self.root), hook_event_name="Stop", stop_hook_active=False)
+        response = json.loads(self.call(sys.executable, "-I", "-S", runner, "stop", answer=json.dumps(event)))
+        self.assertEqual(response, {"systemMessage": "fuselier: approved new checks from your Makefile change: "
+                                                     "make -f Makefile test"})
+        self.assertEqual(self.ran(), ["-f Makefile test"])
+        self.assertEqual(approval.read_bytes(), before)
+        (self.root / "fail").write_text("")
+        self.assertIn("'make' failed (1)", self.cli("work", ok=False))
+        (self.root / "fail").unlink()
+        self.git("add", "Makefile")
+        self.assertIn("fuselier: approved new checks from your Makefile change", self.git("commit", "-m", "make"))
+        self.assertNotIn("fuselier: approved", self.cli("work"))
+
+    def test_fast_forward_pull_and_a_local_edit_wait_for_review(self):
+        approval = self.make_project("test:\n\ttrue\n")
+        before = approval.read_bytes()
+        other = self.other_clone()
+        self.commit_in(other, "Makefile", "test:\n\ttrue\nlint:\n\ttrue\n")
+        self.git("pull", "-q", "--ff-only", str(other), "HEAD")
+        self.stage("notes.txt", "pulled\n")
+        self.assert_waits(self.git("commit", "-m", "after pull"))
+        self.assertEqual(self.ran(), [])
+        self.stage("Makefile", "test:\n\ttrue\nlint:\n\ttrue\ndocs-lint:\n\ttrue\n")
+        self.assert_waits(self.git("commit", "-m", "edited"))
+        self.assertEqual(self.ran(), ["-f Makefile test"])
+        self.assertEqual(approval.read_bytes(), before)
+
+    def test_merge_in_progress_and_a_merge_pull_wait_for_review(self):
+        approval = self.make_project()
+        before = approval.read_bytes()
+        other = self.other_clone()
+        self.commit_in(other, "notes.txt", "theirs\n")
+        self.commit_in(other, "Makefile", "test:\n\ttrue\n")
+        self.stage("notes.txt", "ours\n")
+        self.git("commit", "-qm", "ours")
+        self.git("pull", "-q", "--no-rebase", str(other), "HEAD", ok=False)
+        self.stage("notes.txt", "both\n")
+        self.assert_waits(self.git("commit", "--no-edit"), added=True)
+        self.assertEqual(self.ran(), [])
+        self.commit_in(other, "Makefile", "test:\n\ttrue\nlint:\n\ttrue\n")
+        self.stage("local.txt", "local\n")
+        self.git("commit", "-qm", "local")
+        self.git("pull", "-q", "--no-rebase", "--no-edit", str(other), "HEAD")
+        self.stage("local.txt", "after merge\n")
+        self.assert_waits(self.git("commit", "-m", "after merge"), added=True)
+        self.assertEqual(approval.read_bytes(), before)
+
+    def test_watch_continues_after_a_commit_approves_a_makefile(self):
+        self.make_project(dev=True)
+        watch = subprocess.Popen([sys.executable, "-I", "-S", self.tool, "watch"], cwd=self.root, env=self.env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+        self.addCleanup(watch.stdout.close)
+        self.addCleanup(watch.wait)
+        self.addCleanup(watch.kill)
+        lines = []
+        reader = threading.Thread(target=lambda: lines.extend(watch.stdout), daemon=True)
+        reader.start()
+
+        def seen(text):
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline and not any(text in line for line in lines):
+                time.sleep(0.2)
+            return any(text in line for line in lines)
+
+        self.assertTrue(seen("Watching working files"), lines)
+        self.stage("Makefile", "test:\n\ttrue\n")
+        self.assertIn("fuselier: approved new checks", self.git("commit", "-m", "make"))
+        self.assertTrue(seen("fuselier: watching with the updated approval."), lines)
+        (self.root / "code.c").write_text("int x;\n")
+        self.assertTrue(seen("project command(s) exited successfully"), lines)
+        self.assertIsNone(watch.poll(), lines)
+        approval = next(self.root.parent.glob(".fuselier/*/approved.json"))
+        approval.write_bytes(approval.read_bytes() + b" ")
+        self.assertTrue(seen("fuselier: approval changed. Review setup and restart watch."), lines)
+        self.assertEqual(watch.wait(10), 1, lines)
+
+    def test_pulled_configuration_is_restored_in_the_snapshot(self):
+        probe = ("import os, pathlib, sys; sys.exit(7 if 'pulled' in pathlib.Path('sub/Makefile').read_text() "
+                 "or 'pulled' in pathlib.Path('.npmrc').read_text() or os.path.exists('conftest.py') else 0)")
+        self.make_project(dev=True, files=[("sub/Makefile", "test:\n\ttrue\n"), (".npmrc", "color=false\n")],
+                          answer="\n" + json.dumps([".", "*.c", sys.executable, "-c", probe]) + "\n\nyes\n")
+        other = self.other_clone()
+        self.commit_in(other, "sub/Makefile", "test:\n\techo pulled\n")
+        self.commit_in(other, ".npmrc", "script-shell=pulled\n")
+        self.commit_in(other, "conftest.py", "open('pulled', 'w')\n")
+        self.git("pull", "-q", "--ff-only", str(other), "HEAD")
+        (self.root / "x.c").write_text("int x;\n")
+        output = self.cli("work")
+        self.assertIn("with the approved .npmrc and sub/Makefile and without the new conftest.py", output)
+        self.assertIn("1 project command(s) exited successfully", output)
+        self.stage("x.c", "int x;\n")
+        output = self.git("commit", "-m", "code")
+        self.assertIn("1 project command(s) exited successfully", output)
+        self.assertNotIn("except", output)
+
+    def test_a_reset_after_a_pull_keeps_the_pulled_makefile_pending(self):
+        self.make_project(dev=True)
+        other = self.other_clone()
+        self.commit_in(other, "Makefile", "test:\n\ttrue\n")
+        self.git("pull", "-q", "--ff-only", str(other), "HEAD")
+        self.git("reset", "-q", "--soft", "HEAD~")
+        self.assert_waits(self.git("commit", "-m", "reworked"), added=True)
+        self.git("reset", "-q", "HEAD~")
+        self.assert_waits(self.cli("work"), added=True)
+        self.git("add", "Makefile")
+        self.assert_waits(self.cli("check"), added=True)
+        self.assertEqual(self.ran(), [])
+
+    def test_each_changed_file_is_judged_on_its_own(self):
+        self.make_project("test:\n\ttrue\n", files=[("requirements.txt", "requests\n")])
+        other = self.other_clone()
+        self.commit_in(other, "requirements.txt", "requests\nhostile\n")
+        self.git("pull", "-q", "--ff-only", str(other), "HEAD")
+        self.stage("Makefile", "test:\n\ttrue\nlint:\n\ttrue\n")
+        self.stage("fail", "")
+        output = self.git("commit", "-m", "lint", ok=False)
+        self.assertIn("fuselier: approved new checks from your Makefile change: make -f Makefile lint\n", output)
+        self.assertIn("because the requirements.txt change is not your own edit", output)
+        self.assertIn("'make' failed (1)", output)
+
+    def test_a_package_manager_change_is_not_the_same_check(self):
+        for name in ("npm", "yarn"):
+            self.stub(name, f'echo "{name} $*" >> "$LOG"\n'.encode(), f'@echo {name} %*>> "%LOG%"\r\n'.encode())
+        approval = self.make_project(files=[("package.json", '{"packageManager":"npm@10.0.0","scripts":{"test":"x"}}')],
+                                     answer="\n\nyes\n")
+        self.assertIn(["npm", "run", "test"], [argv for _, _, argv in json.loads(approval.read_text())["checks"]])
+        self.stage("package.json", '{"packageManager":"yarn@1.22.0","scripts":{"test":"x"}}')
+        self.stage("main.js", "0\n")
+        output = self.git("commit", "-m", "yarn")
+        self.assertIn("approving your package.json change would drop the check npm run test", output)
+        self.assertNotIn("fuselier: approved", output)
+        self.assertNotIn("npm run test", self.ran())
+
+    def test_a_script_tool_that_is_not_installed_keeps_the_approval(self):
+        self.stub("npm", b'echo "npm $*" >> "$LOG"\n', b'@echo npm %*>> "%LOG%"\r\n')
+        self.stub("node", b"", b"")
+        self.make_project(files=[("package.json", '{"packageManager":"npm@10.0.0"}')], answer="\nyes\n")
+        self.stage("package.json", '{"packageManager":"npm@10.0.0","scripts":{"test":"vitest run"}}')
+        self.stage("main.js", "0\n")
+        output = self.git("commit", "-m", "vitest")
+        self.assertIn("your package.json change needs vitest, which is not installed", output)
+        self.assertNotIn("fuselier: approved", output)
+        self.assertEqual(self.ran(), [])
+
+    def test_private_script_tools_stay_on_path_for_a_retained_check(self):
+        self.stub("npm", b'echo "npm $PATH" >> "$LOG"\n', b'@echo npm %PATH%>> "%LOG%"\r\n')
+        self.stage("package.json", '{"packageManager":"npm@10.0.0","scripts":{"test":"vitest run"}}')
+        script = ("import sys; from pathlib import Path, PurePosixPath as P; sys.path.insert(0, sys.argv[1]); "
+                  "import checks as q; common = Path(q.git('rev-parse', '--git-common-dir').decode().strip()).resolve(); "
+                  "print(q.tool_home(q.registration(common), P('.'), q.index()))")
+        home = Path(self.call(sys.executable, "-I", "-S", "-c", script, self.tool.parent).strip())
+        tool = home / "vitest/node_modules/.bin" / ("vitest.cmd" if os.name == "nt" else "vitest")
+        tool.parent.mkdir(parents=True)
+        tool.write_bytes(b"@exit /b 0\r\n" if os.name == "nt" else b"#!/bin/sh\n")
+        tool.chmod(0o700)
+        (home / "vitest/verified").write_text(str(tool.relative_to(home / "vitest")), encoding="utf-8")
+        approval = self.make_project(answer="\n\nyes\n")
+        bins = json.loads(approval.read_text())["bins"]
+        self.assertEqual(bins, {".": [str(tool.parent)]})
+        self.stage("package-lock.json", "{}")
+        self.stage("main.js", "0\n")
+        self.assertIn("approved your package-lock.json change", self.git("commit", "-m", "lock"))
+        self.assertEqual(json.loads(approval.read_text())["bins"], bins)
+        self.assertIn(str(tool.parent), self.log.read_text())
+
+    def test_crlf_working_configuration_reaches_the_completion_check(self):
+        self.git("config", "core.autocrlf", "true")
+        self.make_project("test:\n\ttrue\n", dev=True)
+        (self.root / "Makefile").write_bytes(b"test:\r\n\ttrue\r\n")
+        (self.root / "requirements.txt").write_text("requests\n")
+        (self.root / "x.c").write_text("int x;\n")
+        output = self.cli("work")
+        self.assertIn("fuselier: approved your requirements.txt change. The approved checks stay the same.", output)
+        self.assertEqual(self.ran(), ["-f Makefile test"])
+
+    def test_an_unreadable_new_manifest_does_not_block_the_commit(self):
+        self.make_project()
+        self.stage("package.json", "{")
+        output = self.git("commit", "-m", "broken")
+        self.assertIn("fuselier: new checks wait for review because fuselier cannot read your package.json (", output)
+        self.assertIn("without the new package.json. Fix the file and commit again.", output)
+        self.stage("package.json", "{}")
+        self.assertIn("fuselier: approved your package.json change.", self.git("commit", "-m", "fixed"))
+
+    def test_a_skipped_make_target_stays_skipped_after_an_unrelated_change(self):
+        approval = self.make_project("lint:\n\ttrue\ntest:\n\ttrue\n", answer="1\n\nyes\n")
+        self.assertEqual([argv[-1] for _, _, argv in json.loads(approval.read_text())["checks"]], ["test"])
+        self.stage("requirements.txt", "requests\n")
+        self.stage("x.c", "int x;\n")
+        self.assertIn("approved your requirements.txt change. The approved checks stay the same.",
+                      self.git("commit", "-m", "deps"))
+        self.assertEqual(self.ran(), ["-f Makefile test"])
+
+    def test_an_approved_command_missing_from_path_still_stops_the_commit(self):
+        self.make_project("lint:\n\ttrue\ntest:\n\ttrue\n", answer="\n\nyes\n")
+        self.stage("Makefile", "test:\n\ttrue\n")
+        if os.name == "nt":
+            self.env["PATH"] = os.pathsep.join(p for p in self.env["PATH"].split(os.pathsep)
+                                               if not any((Path(p) / name).exists() for name in ("make.cmd", "make.exe")))
+        else:
+            (self.root.parent / "git only").mkdir()
+            (self.root.parent / "git only/git").symlink_to(shutil.which("git"))
+            self.env["PATH"] = str(self.root.parent / "git only")
+        output = self.git("commit", "-m", "drop lint", ok=False)
+        self.assertIn("would drop the check make -f Makefile lint", output)
+        self.assertIn("need 'make' from PATH outside the checkout. Check PATH, then retry. To review checks, run: ", output)
+
+    def test_an_edit_after_resetting_a_pull_keeps_the_pulled_makefile_pending(self):
+        self.make_project(dev=True)
+        other = self.other_clone()
+        self.commit_in(other, "Makefile", "test:\n\ttrue\n")
+        self.git("pull", "-q", "--ff-only", str(other), "HEAD")
+        self.git("reset", "-q", "--soft", "HEAD~")
+        self.stage("Makefile", "# mine\ntest:\n\ttrue\n")
+        self.assert_waits(self.git("commit", "-m", "reworked"), added=True)
+        self.git("reset", "-q", "HEAD~")
+        (self.root / "Makefile").write_text("# mine again\ntest:\n\ttrue\n", encoding="utf-8")
+        self.assert_waits(self.cli("work"), added=True)
+        self.assertEqual(self.ran(), [])
+
+    def test_an_approved_script_tool_missing_from_path_still_fails_with_an_unrelated_change(self):
+        self.stub("npm", b'command -v vitest >/dev/null || exit 3\necho npm >> "$LOG"\n',
+                  b'@where vitest >nul 2>nul || exit /b 3\r\n@echo npm>> "%LOG%"\r\n')
+        self.stub("node", b"", b"")
+        self.stub("vitest", b"", b"")
+        self.make_project(files=[("package.json", '{"packageManager":"npm@10.0.0","scripts":{"test":"vitest run"}}')],
+                          answer="\n\nyes\n")
+        (self.root.parent / "stubs" / ("vitest.cmd" if os.name == "nt" else "vitest")).unlink()
+        self.stage("requirements.txt", "# none\n")
+        self.stage("main.js", "0\n")
+        output = self.git("commit", "-m", "js", ok=False)
+        self.assertIn("'npm' failed (3)", output)
+        self.assertNotIn("needs vitest", output)
+
+    def test_a_malformed_manifest_beside_a_valid_makefile_commits(self):
+        approval = self.make_project()
+        self.stage("package.json", "{")
+        self.stage("Makefile", "test:\n\ttrue\n")
+        output = self.git("commit", "-m", "mixed")
+        self.assertIn("fuselier: approved new checks from your Makefile change: make -f Makefile test\n", output)
+        self.assertIn("fuselier cannot read your package.json (", output)
+        self.assertEqual(self.ran(), ["-f Makefile test"])
+        self.assertIn("package.json", json.loads(approval.read_text())["trusted"])
+        for text in ('{"scripts":null}', '{"scripts":{"test":null}}', '[]'):
+            self.stage("package.json", text)
+            self.assertIn("fuselier cannot read your package.json (", self.git("commit", "-m", text))
+
+    def test_a_skipped_make_target_stays_skipped_after_editing_its_makefile(self):
+        approval = self.make_project("lint:\n\ttrue\ntest:\n\ttrue\n", answer="1\n\nyes\n")
+        self.stage("Makefile", "# comment\nlint:\n\ttrue\ntest:\n\techo changed\n")
+        self.stage("x.c", "int x;\n")
+        self.assertIn("approved your Makefile change. The approved checks stay the same.", self.git("commit", "-m", "edit"))
+        self.assertEqual(self.ran(), ["-f Makefile test"])
+        self.stage("Makefile", "lint:\n\ttrue\ntest:\n\ttrue\ntypecheck:\n\ttrue\n")
+        output = self.git("commit", "-m", "typecheck")
+        self.assertIn("approved new checks from your Makefile change: make -f Makefile typecheck\n", output)
+        self.assertNotIn("lint", [argv[-1] for _, _, argv in json.loads(approval.read_text())["checks"]])
+
+    def test_json_learning_skips_omitted_configuration(self):
+        self.make_project(dev=True, options=["--learn-json"])
+        (self.root / "package.json").write_text("{", encoding="utf-8")
+        self.assertIn("fuselier cannot read your package.json (", self.cli("work"))
+        (self.root / "package.json").unlink()
+        other = self.other_clone()
+        self.commit_in(other, "package.json", "{}")
+        self.git("pull", "-q", "--ff-only", str(other), "HEAD")
+        (self.root / "package.json").write_text('{"name": "x"}', encoding="utf-8")
+        self.assertIn("without the new package.json", self.cli("work"))
+
+    def test_python_learning_skips_a_pulled_conftest(self):
+        manual = [".", "*.py", sys.executable, "-c", "0"]
+        self.make_project(manual=manual, dev=True, options=["--learn-python"])
+        other = self.other_clone()
+        self.commit_in(other, "conftest.py", "x = 1\n")
+        self.git("pull", "-q", "--ff-only", str(other), "HEAD")
+        (self.root / "conftest.py").write_text("x = 2\n", encoding="utf-8")
+        output = self.cli("work")
+        self.assertIn("without the new conftest.py", output)
+
+    def test_own_edits_after_ordinary_history_moves_are_approved(self):
+        self.make_project("test:\n\ttrue\n")
+        self.stage("Makefile", "test:\n\ttrue\nlint:\n\ttrue\n")
+        self.assertIn("approved new checks", self.git("commit", "-m", "lint"))
+        self.cli("enable", answer="\n\nyes\n")
+        self.stage("Makefile", "test:\n\ttrue\n")
+        output = self.git("commit", "-m", "back")
+        self.assertIn("approving your Makefile change would drop the check make -f Makefile lint", output)
+        self.assertNotIn("may have come with a commit", output)
+        self.cli("enable", answer="\n\nyes\n")
+        self.stage("requirements.txt", "requests\n")
+        self.assertIn("approved your requirements.txt change", self.git("commit", "-m", "deps"))
+        self.cli("enable", answer="\n\nyes\n")
+        self.git("rm", "-q", "requirements.txt")
+        self.assertIn("approved your requirements.txt change", self.git("commit", "-m", "no deps"))
+        self.stage("Makefile", "test:\n\ttrue\ntypecheck:\n\ttrue\n")
+        self.assertIn("approved new checks", self.git("commit", "--amend", "-m", "typecheck"))
+        self.git("checkout", "-qb", "feature")
+        self.stage("Makefile", "test:\n\ttrue\ntypecheck:\n\ttrue\ndocs-lint:\n\ttrue\n")
+        self.assertIn("approved new checks", self.git("commit", "-m", "docs"))
+        other = self.other_clone()
+        self.commit_in(other, "notes.txt", "theirs\n")
+        self.git("pull", "-q", "--no-rebase", "--no-edit", str(other), "HEAD")
+        self.stage("Makefile", "test:\n\ttrue\ntypecheck:\n\ttrue\ndocs-lint:\n\ttrue\narchitecture:\n\ttrue\n")
+        self.assertIn("approved new checks from your Makefile change: make -f Makefile architecture",
+                      self.git("commit", "-m", "architecture"))
+
+    def test_a_check_failing_on_restored_configuration_points_to_review(self):
+        probe = "import pathlib, sys; sys.exit(4 if 'old' in pathlib.Path('sub/Makefile').read_text() else 0)"
+        self.make_project(files=[("sub/Makefile", "test:\n\techo old\n")],
+                          answer="\n" + json.dumps([".", "*.c", sys.executable, "-c", probe]) + "\n\nyes\n")
+        other = self.other_clone()
+        self.commit_in(other, "sub/Makefile", "test:\n\techo new\n")
+        self.git("pull", "-q", "--ff-only", str(other), "HEAD")
+        self.stage("x.c", "int x;\n")
+        output = self.git("commit", "-m", "code", ok=False)
+        self.assertIn("failed (4)", output)
+        self.assertIn("fuselier: this check ran with the approved sub/Makefile, which may not match the pulled code. "
+                      "To review the waiting changes, run: ", output)
+
+    def test_work_without_development_approval_names_the_dev_setup(self):
+        self.make_project()
+        self.assertRegex(self.cli("work", ok=False), r"To approve them, run: .*checks\.py'? enable --dev\n")
+
+    def test_a_reset_to_a_divergent_branch_keeps_the_pulled_makefile_pending(self):
+        self.make_project(dev=True)
+        branch = self.git("branch", "--show-current").strip()
+        self.git("checkout", "-qb", "topic")
+        other = self.other_clone()
+        self.commit_in(other, "Makefile", "test:\n\ttrue\n")
+        self.git("pull", "-q", "--ff-only", str(other), "HEAD")
+        self.git("checkout", "-q", branch)
+        self.stage("main.c", "int x;\n")
+        self.git("commit", "-qm", "main moves on")
+        self.git("checkout", "-q", "topic")
+        self.git("reset", "-q", "--soft", branch)
+        self.assert_waits(self.git("commit", "-m", "reworked"), added=True)
+        self.git("reset", "-q", branch)
+        (self.root / "Makefile").write_text("# mine\ntest:\n\ttrue\n", encoding="utf-8")
+        self.assert_waits(self.cli("work"), added=True)
+        self.git("add", "Makefile")
+        self.assert_waits(self.cli("check"), added=True)
+        self.assertEqual(self.ran(), [])
+
+    def test_a_local_edit_after_a_clean_branch_switch_is_your_own(self):
+        self.make_project("test:\n\ttrue\n")
+        branch = self.git("branch", "--show-current").strip()
+        self.git("checkout", "-qb", "review")
+        self.stage("Makefile", "test:\n\ttrue\nlint:\n\ttrue\n")
+        self.git("commit", "-qm", "review", "--no-verify")
+        self.git("switch", "-qc", "mine", branch)
+        self.stage("Makefile", "test:\n\tfalse\n")
+        self.stage("fail", "")
+        output = self.git("commit", "-m", "mine", ok=False)
+        self.assertIn("fuselier: approved your Makefile change", output)
+        self.assertIn("'make' failed (1)", output)
+        self.git("reset", "-q", "--hard")
+        self.git("checkout", "-q", "--detach", "review")
+        self.git("checkout", "-q", "mine")
+        self.stage("Makefile", "test:\n\tfalse\n")
+        self.stage("fail", "")
+        self.assertIn("'make' failed (1)", self.git("commit", "-m", "again", ok=False))
+
+    def test_an_edit_to_a_manifest_staged_at_setup_is_your_own(self):
+        self.stage("README.md", "hello\n")
+        self.git("commit", "-qm", "readme")
+        self.make_project("test:\n\ttrue\n", commit=False, files=[("fail", "")])
+        self.assertIn("'make' failed (1)", self.git("commit", "-m", "first", ok=False))
+        self.stage("Makefile", "# mine\ntest:\n\ttrue\n")
+        output = self.git("commit", "-m", "retry", ok=False)
+        self.assertIn("fuselier: approved your Makefile change", output)
+        self.assertIn("'make' failed (1)", output)
+        self.assertEqual(self.ran(), ["-f Makefile test", "-f Makefile test"])
+
+    def test_an_edit_over_an_unreviewed_head_runs_the_approved_version(self):
+        self.stage("Makefile", "test:\n\ttrue\n")
+        self.git("commit", "-qm", "before setup")
+        self.make_project("# edited\ntest:\n\ttrue\n", commit=False, files=[("fail", "")])
+        self.stage("Makefile", "# edited again\ntest:\n\ttrue\n")
+        output = self.git("commit", "-m", "retry", ok=False)
+        self.assertIn("Makefile change is not your own edit of a version you reviewed", output)
+        self.assertIn("'make' failed (1)", output)
+        self.git("restore", "--staged", "--worktree", "Makefile")
+        self.assertIn("is not your own edit", self.cli("check", ok=False))
+
+    def test_setup_over_a_pulled_makefile_keeps_it_pending(self):
+        self.make_project(dev=True, files=[("x.c", "int x;\n")])
+        other = self.other_clone()
+        for change in ("delete", "replace"):
+            self.commit_in(other, "Makefile", f"test:\n\ttrue\n# {change}\n")
+            self.git("pull", "-q", "--ff-only", str(other), "HEAD")
+            self.assert_waits(self.cli("check"), added=True)
+            if change == "delete":
+                self.git("rm", "-q", "Makefile")
+                self.cli("enable", "--dev", answer="\nyes\n")
+            else:
+                self.stage("Makefile", "test:\n\ttrue\n")
+                self.cli("enable", "--dev", answer="\n\nyes\n")
+            self.git("reset", "-q", "--hard", "HEAD")
+            (self.root / "Makefile").write_text(f"# mine\ntest:\n\ttrue\n# {change}\n", encoding="utf-8")
+            self.assertIn("may have come with a commit", self.cli("work"))
+            self.git("add", "Makefile")
+            self.assertIn("may have come with a commit", self.cli("check"))
+            self.git("checkout", "-qb", f"away-{change}")
+            self.git("checkout", "-q", "-")
+            self.assertIn("may have come with a commit", self.cli("check"))
+            self.assertEqual(self.ran(), [] if change == "delete" else ["-f Makefile test"] * 3)
+            self.git("reset", "-q", "--hard", "HEAD")
+
+    def test_an_unrelated_history_move_keeps_a_setup_edit_your_own(self):
+        self.stage("README.md", "hello\n")
+        self.git("commit", "-qm", "readme")
+        self.make_project("test:\n\ttrue\n", commit=False, files=[("fail", "")])
+        other = self.other_clone()
+        moves = [lambda: (self.commit_in(other, "notes.md", "theirs\n"),
+                          self.git("pull", "-q", "--ff-only", str(other), "HEAD")),
+                 lambda: (self.stage("docs.md", "docs\n"), self.git("commit", "-qm", "docs", "--only", "docs.md")),
+                 lambda: (self.stage("docs.md", "more\n"),
+                          self.git("commit", "-q", "--amend", "-m", "docs", "--only", "docs.md"))]
+        for number, move in enumerate(moves):
+            self.assertIn("'make' failed (1)", self.git("commit", "-m", "try", ok=False))
+            move()
+            self.stage("Makefile", f"# edit {number}\ntest:\n\ttrue\n")
+            output = self.git("commit", "-m", "retry", ok=False)
+            self.assertIn("fuselier: approved your Makefile change", output)
+            self.assertIn("'make' failed (1)", output)
+
+    def test_a_branch_at_the_same_commit_keeps_a_reset_pull_pending(self):
+        self.make_project(dev=True)
+        other = self.other_clone()
+        self.commit_in(other, "Makefile", "test:\n\ttrue\n")
+        self.git("pull", "-q", "--ff-only", str(other), "HEAD")
+        self.git("reset", "-q", "--soft", "HEAD~")
+        self.git("switch", "-qc", "topic")
+        self.assert_waits(self.git("commit", "-m", "reworked"), added=True)
+        self.git("reset", "-q")
+        self.git("switch", "-qc", "again")
+        self.assert_waits(self.cli("work"), added=True)
+        self.git("add", "Makefile")
+        self.assert_waits(self.cli("check"), added=True)
+        self.assertEqual(self.ran(), [])
+
+    def test_many_same_commit_entries_keep_a_reset_pull_pending(self):
+        self.make_project(dev=True)
+        other = self.other_clone()
+        self.commit_in(other, "Makefile", "test:\n\ttrue\n")
+        self.git("pull", "-q", "--ff-only", str(other), "HEAD")
+        self.git("reset", "-q", "--soft", "HEAD~")
+        for _ in range(70):
+            self.git("reset", "-q", "--soft", "HEAD")
+        self.assertGreater(len(self.git("reflog").splitlines()), 70)
+        self.assert_waits(self.cli("work"), added=True)
+
+    def test_first_setup_does_not_trust_an_unseen_head_version(self):
+        self.stage("Makefile", "test:\n\ttrue\n")
+        self.git("commit", "-qm", "upstream")
+        approval = self.make_project(commit=False, files=[("Makefile", "build:\n\ttrue\n")])
+        self.assertNotIn("Makefile", json.loads(approval.read_text())["trusted"])
+        self.stage("x.c", "int x;\n")
+        output = self.git("commit", "-m", "fix", "--only", "x.c")
+        self.assertIn("Makefile change is not your own edit of a version you reviewed", output)
+        self.assertEqual(self.ran(), [])
+
+    def test_a_pulled_deletion_keeps_the_approved_file(self):
+        probe = "import os, sys; sys.exit(0 if os.path.exists('requirements.txt') else 7)"
+        self.make_project(files=[("requirements.txt", "requests\n")],
+                          answer=json.dumps([".", "*.c", sys.executable, "-c", probe]) + "\n\nyes\n")
+        other = self.other_clone()
+        self.call("git", "-C", str(other), "rm", "-q", "requirements.txt")
+        self.call("git", "-C", str(other), "commit", "-qm", "drop requirements")
+        self.git("pull", "-q", "--ff-only", str(other), "HEAD")
+        self.stage("x.c", "int x;\n")
+        output = self.git("commit", "-m", "code")
+        self.assertIn("requirements.txt change is not your own edit", output)
+        self.assertIn("1 project command(s) exited successfully", output)
+
+    def test_a_setup_version_survives_many_later_edits(self):
+        self.make_project("test:\n\ttrue\n")
+        branch = self.git("branch", "--show-current").strip()
+        self.git("checkout", "-qb", "busy")
+        for number in range(20):
+            self.stage("Makefile", f"# {number}\ntest:\n\ttrue\n")
+            self.assertIn("fuselier: approved your Makefile change", self.git("commit", "-m", f"edit {number}"))
+        self.git("checkout", "-q", branch)
+        self.stage("Makefile", "# release\ntest:\n\ttrue\n")
+        self.stage("fail", "")
+        output = self.git("commit", "-m", "release fix", ok=False)
+        self.assertIn("fuselier: approved your Makefile change", output)
+        self.assertIn("'make' failed (1)", output)
+
+    def test_forward_resets_follow_the_tip(self):
+        self.make_project("test:\n\ttrue\n")
+        other = self.other_clone()
+        self.commit_in(other, "notes.txt", "theirs\n")
+        self.git("fetch", "-q", str(other), "HEAD")
+        self.git("reset", "-q", "--hard", "FETCH_HEAD")
+        self.stage("Makefile", "test:\n\ttrue\nlint:\n\ttrue\n")
+        self.assertIn("approved new checks from your Makefile change", self.git("commit", "-m", "lint"))
+        self.commit_in(other, "Makefile", "test:\n\ttrue\ntypecheck:\n\ttrue\n")
+        self.git("fetch", "-q", str(other), "HEAD")
+        self.git("reset", "-q", "--hard", "FETCH_HEAD")
+        self.stage("Makefile", "# mine\ntest:\n\ttrue\ntypecheck:\n\ttrue\n")
+        self.assert_waits(self.git("commit", "-m", "comment"))
+        self.assertEqual(self.ran(), ["-f Makefile lint", "-f Makefile lint", "-f Makefile test", "-f Makefile test"])
+
+    def test_restoring_a_declined_target_keeps_it_skipped(self):
+        approval = self.make_project("lint:\n\ttrue\ntest:\n\ttrue\n", answer="1\n\nyes\n")
+        self.assertEqual(json.loads(approval.read_text())["skipped"], [[".", "make", "lint"]])
+        self.stage("Makefile", "test:\n\ttrue\n")
+        self.cli("check")
+        self.git("restore", "--staged", "--worktree", "Makefile")
+        self.stage("x.c", "int x;\n")
+        self.git("commit", "-m", "code")
+        self.assertEqual(self.ran(), ["-f Makefile test", "-f Makefile test"])
+        self.assertNotIn("lint", [argv[-1] for _, _, argv in json.loads(approval.read_text())["checks"]])
+
+    def conflicting_branch(self):
+        branch = self.git("branch", "--show-current").strip()
+        self.git("checkout", "-qb", "side")
+        self.stage("notes.txt", "side\n")
+        self.stage("Makefile", "test:\n\ttrue\n")
+        self.git("commit", "-qm", "side", "--no-verify")
+        self.git("checkout", "-q", branch)
+        self.stage("notes.txt", "main\n")
+        self.git("commit", "-qm", "main")
+        return branch
+
+    def test_rebase_in_progress_waits_for_review(self):
+        self.make_project()
+        branch = self.conflicting_branch()
+        self.git("checkout", "-q", "side")
+        self.git("rebase", branch, ok=False)
+        self.stage("notes.txt", "both\n")
+        self.stage("Makefile", "test:\n\ttrue\nlint:\n\ttrue\n")
+        self.assert_waits(self.cli("check"), added=True)
+        self.assertEqual(self.ran(), [])
+
+    def test_cherry_pick_waits_for_review(self):
+        self.make_project()
+        self.conflicting_branch()
+        self.git("cherry-pick", "side", ok=False)
+        self.stage("notes.txt", "both\n")
+        self.assert_waits(self.git("commit", "--no-edit"), added=True)
+        self.assertEqual(self.ran(), [])
+
+    def test_auto_approval_keeps_the_existing_approval_rather_than_drop_a_check(self):
+        manual = [".", "*.txt", sys.executable, "-c", "open('ran-manual', 'w')"]
+        approval = self.make_project("test:\n\ttrue\nlint:\n\ttrue\n", manual)
+        before = approval.read_bytes()
+        self.stage("Makefile", "test:\n\ttrue\n")
+        self.stage("notes.txt", "changed\n")
+        self.stage("fail", "")
+        output = self.git("commit", "-m", "drop lint", ok=False)
+        self.assertIn("fuselier: new checks wait for review because approving your Makefile change would drop the check "
+                      "make -f Makefile lint. The approved checks still run, except make -f Makefile lint. To review, run: ", output)
+        self.assertIn("'make' failed (1)", output)
+        self.git("rm", "-q", "--cached", "fail")
+        (self.root / "fail").unlink()
+        output = self.git("commit", "-m", "drop lint")
+        self.assertIn("ran-manual", output)
+        self.assertEqual(self.ran(), ["-f Makefile test", "-f Makefile test"])
+        self.assertEqual({key: value for key, value in json.loads(approval.read_text()).items() if key != "trusted"},
+                         {key: value for key, value in json.loads(before).items() if key != "trusted"})
+        self.assertIn("approving your Makefile change would drop", self.git("commit", "--allow-empty", "-m", "still own"))
+        self.stage("Makefile", "test:\n\ttrue\nlint:\n\ttrue\ntypecheck:\n\ttrue\n")
+        output = self.git("commit", "-m", "add typecheck")
+        self.assertIn("fuselier: approved new checks from your Makefile change: make -f Makefile typecheck\n", output)
+        self.assertIn([".", "manual:*.txt", manual[2:]], json.loads(approval.read_text())["checks"])
 
 
 class Installer(unittest.TestCase):
@@ -803,16 +1459,19 @@ class Installer(unittest.TestCase):
                 self.assertIn("Verified Python 3.11+", self.run_installer("\n1\n", "--customize"))
                 self.assertEqual(log.read_text(), (policy or "-") + "\n")
 
+    def one_liner_rerun(self):
+        raw = "https://raw.githubusercontent.com/dimitritholen/fuselier/main/install"
+        return (f"irm {raw}.ps1 | iex" if os.name == "nt" else
+                f"curl -fsSL {raw}.sh | sh" if shutil.which("curl", path=self.env["PATH"]) else
+                f"wget -q --no-hsts -O- {raw}.sh | sh" if "--no-hsts" in subprocess.run(
+                    [shutil.which("wget", path=self.env["PATH"]), "--help"], stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, text=True).stdout
+                else f"wget -qO- {raw}.sh | sh")
+
     def test_downloaded_copy_prints_the_one_liner(self):
         self.env["FUSELIER_ARCHIVE_REF"] = "main"
         output = self.run_installer("\n1\n\n\n\n")
-        raw = "https://raw.githubusercontent.com/dimitritholen/fuselier/main/install"
-        rerun = (f"irm {raw}.ps1 | iex" if os.name == "nt" else
-                 f"curl -fsSL {raw}.sh | sh" if shutil.which("curl", path=self.env["PATH"]) else
-                 f"wget -q --no-hsts -O- {raw}.sh | sh" if "--no-hsts" in subprocess.run(
-                     [shutil.which("wget", path=self.env["PATH"]), "--help"], stdout=subprocess.PIPE,
-                     stderr=subprocess.STDOUT, text=True).stdout
-                 else f"wget -qO- {raw}.sh | sh")
+        rerun = self.one_liner_rerun()
         self.assertIn(f"\n  {rerun}\n", output)
         self.assertIn("from GitHub (main), in a temporary folder removed after setup", output)
         self.assertNotIn("Checking fuselier origin", output)
@@ -825,6 +1484,28 @@ class Installer(unittest.TestCase):
                                 encoding="utf-8", errors="replace", cwd=self.home)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("--tools needs a fuselier clone.", result.stdout + result.stderr)
+
+    def test_waiting_review_names_the_installer_that_set_up_the_project(self):
+        clone = f"& '{self.source / 'install.ps1'}'" if os.name == "nt" else f"sh '{self.source / 'install.sh'}'"
+        for ref, rerun in (("", clone), ("main", self.one_liner_rerun())):
+            with self.subTest(ref=ref):
+                self.env["FUSELIER_ARCHIVE_REF"] = ref
+                project = self.project(name=f"project {ref or 'clone'}")
+                self.run_installer("\n\n\n", cwd=project)
+                git = ["git", "-C", str(project), "commit", "-qm"]
+                self.stage(project, "notes.txt", "first\n")
+                result = subprocess.run([*git, "first"], env=self.env, capture_output=True, text=True, encoding="utf-8")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"including 'notes.txt'. To review coverage, run: {rerun}\n", result.stderr)
+                self.stage(project, "Makefile", "test:\n\ttrue\n")
+                subprocess.run([*git, "make", "--no-verify"], check=True, env=self.env)
+                self.stage(project, "notes.txt", "changed\n")
+                result = subprocess.run([*git, "notes"], env=self.env, capture_output=True, text=True, encoding="utf-8")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("fuselier: new checks wait for review because the Makefile change is not your own edit", result.stderr)
+                self.assertIn(f". To review, run: {rerun}\n", result.stderr)
+                self.assertIn("including 'notes.txt'.\n", result.stderr)
+                self.assertEqual(result.stderr.count(rerun), 1, result.stderr)
 
     def snapshot(self, *folders):
         return {path: path.read_bytes() if path.is_file() else None for folder in folders for path in folder.rglob("*")

@@ -23,9 +23,7 @@ SYSTEM = {
     "make": (None, "make", "make"),
     "shfmt": (None, "shfmt", "shfmt"),
 }
-JS_TOOLS = {"eslint": "eslint", "tsc": "typescript", "jest": "jest", "vitest": "vitest",
-            "prettier": "prettier", "biome": "@biomejs/biome", "mocha": "mocha",
-            "markdownlint": "markdownlint-cli"}
+JS_TOOLS = q.JS_TOOLS
 WINDOWS = os.name == "nt"
 BIN = "Scripts" if WINDOWS else "bin"
 EXE = ".exe" if WINDOWS else ""
@@ -439,15 +437,9 @@ def scan(state, files, missing=None):
                 if name == "ruff" and (path := external(name)):
                     print(f"  {reason} on PATH: {path!r}")
                     continue
-                if name == "pytest":
-                    prefix = Path(sys.executable).parent.parent
-                    if not (prefix / "pyvenv.cfg").is_file():
-                        prefix = Path(sys.prefix)
-                    site = "Lib" if WINDOWS else f"lib/python{sys.version_info.major}.{sys.version_info.minor}"
-                    module = prefix / site / "site-packages/pytest/__main__.py"
-                    if module.is_file():
-                        print(f"  {reason} module found for {sys.executable!r}; import untested.")
-                        continue
+                if name == "pytest" and q.pytest_module():
+                    print(f"  {reason} module found for {sys.executable!r}; import untested.")
+                    continue
                 spec = python_spec(folder, files, name)
                 if not spec:
                     print(f"  {reason}: manual install with project constraints/lock.")
@@ -476,18 +468,11 @@ def scan(state, files, missing=None):
         for d, _, argv, _ in jobs:
             if d != folder or argv[0] != pm:
                 continue
-            task = argv[-1]
-            for key in ("pre" + task, task, "post" + task):
-                if key not in scripts:
-                    continue
-                for part in re.split(r"&&|\|\||[;|]", scripts[key]):
-                    if not part.split():
-                        continue
-                    name = part.split()[0]
-                    if name in JS_TOOLS:
-                        needs[name] = "Required by " + key
-                    elif name not in ("node", pm):
-                        print(f"  Review {name!r} in {key} manually; script dependencies unverified.")
+            for key, name in q.script_commands(scripts, argv[-1]):
+                if name in JS_TOOLS:
+                    needs[name] = "Required by " + key
+                elif name not in ("node", pm):
+                    print(f"  Review {name!r} in {key} manually; script dependencies unverified.")
         for task, candidates in [("lint", ("eslint", "biome")), ("test", ("jest", "mocha", "vitest"))]:
             if task not in scripts and not packages[folder].get("workspaces"):
                 candidate = next((name for name in candidates if any(

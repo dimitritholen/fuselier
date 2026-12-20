@@ -306,6 +306,23 @@ unset CDPATH FUSELIER_ARCHIVE_REF
 start_dir=$(pwd -P)
 source_dir=$(cd -P "$(dirname "$0")" && pwd)
 
+quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+rerun="sh $(quote "$source_dir/install.sh")"
+rerun_customize="$rerun --customize"
+if [ -n "$downloaded" ]; then
+    rerun='curl -fsSL https://raw.githubusercontent.com/dimitritholen/fuselier/main/install.sh'
+    if ! command -v curl >/dev/null 2>&1; then
+        rerun='wget -qO- https://raw.githubusercontent.com/dimitritholen/fuselier/main/install.sh'
+        if wget --help 2>&1 | grep -q -e --no-hsts; then rerun='wget -q --no-hsts -O- https://raw.githubusercontent.com/dimitritholen/fuselier/main/install.sh'; fi
+    fi
+    rerun_customize="$rerun | sh -s -- --customize"
+    rerun="$rerun | sh"
+fi
+export FUSELIER_REVIEW="$rerun"
+
 find_python() {
     for name in python3 python3.14 python3.13 python3.12 python3.11; do
         python=$(command -v "$name" || :)
@@ -806,10 +823,6 @@ screen() {
     if [ -z "$ui" ]; then printf '\n%s\n\n' "$1"; fi
 }
 
-quote() {
-    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
-}
-
 todo() {
     left="$left$1	$2$newline"
     case $2 in *"$rerun") covered=1 ;; esac
@@ -982,17 +995,6 @@ if [ "$action" = Install ] && [ -z "$customize" ]; then
     agents=
     left=
     covered=
-    rerun="sh $(quote "$source_dir/install.sh")"
-    rerun_customize="$rerun --customize"
-    if [ -n "$downloaded" ]; then
-        rerun='curl -fsSL https://raw.githubusercontent.com/dimitritholen/fuselier/main/install.sh'
-        if ! command -v curl >/dev/null 2>&1; then
-            rerun='wget -qO- https://raw.githubusercontent.com/dimitritholen/fuselier/main/install.sh'
-            if wget --help 2>&1 | grep -q -e --no-hsts; then rerun='wget -q --no-hsts -O- https://raw.githubusercontent.com/dimitritholen/fuselier/main/install.sh'; fi
-        fi
-        rerun_customize="$rerun | sh -s -- --customize"
-        rerun="$rerun | sh"
-    fi
     for i in 1 2; do
         case $picks in *"$i"*) ;; *) continue ;; esac
         name=Claude\ Code
