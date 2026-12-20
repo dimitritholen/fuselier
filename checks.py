@@ -365,6 +365,13 @@ def declared(check):
     return {str(P(folder) / name) for name in names}
 
 
+def identity(check):
+    folder, kind, argv = check
+    stem = Path(argv[0]).stem
+    named = stem in ("make", "gmake") or stem in LOCKS.values()
+    return [folder, kind, argv[-1] if named else kind if kind in ("ruff", "pytest", "go") else stem]
+
+
 def show(check):
     folder, _, argv = check
     return shlex.join(argv) + ("" if folder == "." else f" in {folder}/")
@@ -407,10 +414,12 @@ def incoming(approval, current):
              for name in current}
     base = versions(head, list(current))
     foreign = {name for name, oid in base.items() if oid not in known[name]}
-    for prior in {revision("ORIG_HEAD"), revision("HEAD@{1}")} - {None, head}:
-        if not subprocess.run([executable("git"), "merge-base", "--is-ancestor", head, prior]).returncode:
-            foreign.update(name for name, oid in versions(prior, list(current)).items()
-                           if oid != base[name] and oid not in known[name])
+    last = subprocess.run([executable("git"), "-c", "core.fsmonitor=false", "log", "-g", "-1", "--format=%gs", "HEAD"],
+                          capture_output=True).stdout
+    prior = revision("HEAD@{1}") if last.startswith(b"reset:") else None
+    if prior and prior != head and subprocess.run([executable("git"), "merge-base", "--is-ancestor", prior, head]).returncode:
+        foreign.update(name for name, oid in versions(prior, list(current)).items()
+                       if oid != base[name] and oid not in known[name])
     return foreign
 
 
@@ -485,14 +494,12 @@ def reconcile(old, files, configs, current, state, save=None):
     checks, bins = selection(view, state, previous, known)
     approved_view = restore(files, {name: approved.get(name) for name in current})
     try:
-        baseline, _ = selection(approved_view, state, previous, known)
         before = {p.parent: json.loads(manifest(approved_view, p)) for p in approved_view if p.name == "package.json"}
-    except (ValueError, KeyError, TypeError, AttributeError, subprocess.CalledProcessError, SystemExit):
-        baseline, before = [], {}
-    excluded = [check for check in baseline if not any(same(check, item) for item in previous)]
-    checks = [check for check in checks if not any(same(check, item) for item in excluded)]
+    except (ValueError, KeyError, subprocess.CalledProcessError, SystemExit):
+        before = {}
+    checks = [check for check in checks if identity(check) not in old.get("skipped", [])]
     checks += [check for check in previous if check[1].startswith("manual:") and check not in checks]
-    update, trusted, needs = {}, old.get("trusted", {}), {}
+    update, trusted, needs, approval = {}, old.get("trusted", {}), {}, None
     if own:
         lost = [check for check in previous if not any(same(check, item) for item in checks)]
         packages = {p.parent: json.loads(manifest(view, p)) for p in view if p.name == "package.json"}
@@ -513,8 +520,8 @@ def reconcile(old, files, configs, current, state, save=None):
             trusted = remember(old, own, approved)
             added = [show(check) for check in checks if check not in previous]
             names = listing(map(plain, own))
-            print(f"fuselier: approved new checks from your {names} change: {', '.join(added)}" if added else
-                  f"fuselier: approved your {names} change. The approved checks stay the same.", flush=True)
+            approval = (f"fuselier: approved new checks from your {names} change: {', '.join(added)}" if added else
+                        f"fuselier: approved your {names} change. The approved checks stay the same.")
             run = checks
         else:
             run = [check for check in checks if check in previous and id(check) not in needs]
@@ -524,6 +531,8 @@ def reconcile(old, files, configs, current, state, save=None):
         trusted = remember(dict(old, trusted=trusted), [*(own if lost or missing else ()), *broken], configs)
     if save and (update or trusted != old.get("trusted", {})):
         save(dict(old, **update, trusted=trusted))
+    if approval:
+        print(approval, flush=True)
     reasons = []
     if foreign:
         reasons.append(f"the {listing(map(plain, sorted(foreign)))} change came with a commit, pull or merge, "
@@ -1843,6 +1852,9 @@ def main(argv=None, confirm=None):
     if confirm is None:
         explain(state, common, target, previous, guided, old, args.dev, extension, old_extension)
     checks, bins = review(files, state, guided, quiet=confirm is not None)
+    with redirect_stdout(io.StringIO()):
+        detected, _ = review(files, state, quiet=True)
+    skipped = sorted({tuple(identity(check)) for check in detected if not any(same(check, item) for item in checks)})
     if learning:
         if not (old and old.get("learn")) and (store.exists() or store.is_symlink()):
             fail(f"preserving existing {store}.")
@@ -1875,6 +1887,7 @@ def main(argv=None, confirm=None):
                            dev=digest(package) if package else None, fix=args.fix_python, formatters=formatters,
                            learn=learning, python_version=sys.version_info[:2] if args.learn_python else None,
                            manual=target == manual, configs=configs, checks=checks, bins=bins,
+                           skipped=[list(item) for item in skipped],
                            review=rerun), sort_keys=True).encode()
     reset = old and old.get("learn") and old_data != data and load_learning(store)[0]
     scope = "staged, unstaged and new nonignored" if args.dev else "staged"
