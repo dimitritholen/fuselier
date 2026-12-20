@@ -739,8 +739,8 @@ class Checks(unittest.TestCase):
 
     def test_a_script_tool_that_is_not_installed_keeps_the_approval(self):
         self.stub("npm", b'echo "npm $*" >> "$LOG"\n', b'@echo npm %*>> "%LOG%"\r\n')
+        self.stub("node", b"", b"")
         self.make_project(files=[("package.json", '{"packageManager":"npm@10.0.0"}')], answer="\nyes\n")
-        self.stage("package.json", '{"packageManager":"npm@10.0.0","scripts":{"test":"vitest-not-installed run"}}')
         self.stage("package.json", '{"packageManager":"npm@10.0.0","scripts":{"test":"vitest run"}}')
         self.stage("main.js", "0\n")
         output = self.git("commit", "-m", "vitest")
