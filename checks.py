@@ -405,10 +405,12 @@ def incoming(approval, current):
         return set()
     known = {name: {approval["configs"].get(name, [None, ""])[1], *approval.get("trusted", {}).get(name, [])}
              for name in current}
-    foreign = {name for name, oid in versions(head, list(current)).items() if oid not in known[name]}
+    base = versions(head, list(current))
+    foreign = {name for name, oid in base.items() if oid not in known[name]}
     for prior in {revision("ORIG_HEAD"), revision("HEAD@{1}")} - {None, head}:
-        foreign.update(name for name, oid in versions(prior, list(current)).items()
-                       if oid in current[name] and oid not in known[name])
+        if not subprocess.run([executable("git"), "merge-base", "--is-ancestor", head, prior]).returncode:
+            foreign.update(name for name, oid in versions(prior, list(current)).items()
+                           if oid != base[name] and oid not in known[name])
     return foreign
 
 
@@ -433,10 +435,28 @@ def unreadable(files, names):
         if path in files and path.name in ("package.json", "pyproject.toml", "Makefile"):
             try:
                 text = manifest(files, path)
-                json.loads(text) if path.name == "package.json" else tomllib.loads(text) if path.suffix == ".toml" else None
+                if path.name == "package.json":
+                    shape(json.loads(text))
+                elif path.suffix == ".toml" and not isinstance(tomllib.loads(text).get("tool", {}), dict):
+                    raise ValueError("tool is not a table")
             except ValueError as error:
                 problems[name] = str(error).splitlines()[0][:80]
     return problems
+
+
+def shape(package):
+    if not isinstance(package, dict):
+        raise ValueError("expected an object")
+    scripts = package.get("scripts", {})
+    if not isinstance(scripts, dict) or not all(isinstance(value, str) for value in scripts.values()):
+        raise ValueError("scripts must map names to command strings")
+    if not isinstance(package.get("packageManager", ""), str):
+        raise ValueError("packageManager must be a string")
+    workspaces = package.get("workspaces", [])
+    if isinstance(workspaces, dict):
+        workspaces = workspaces.get("packages", [])
+    if not isinstance(workspaces, list) or not all(isinstance(item, str) for item in workspaces):
+        raise ValueError("workspaces must be a list of strings")
 
 
 def selection(files, state, previous, known):
@@ -463,38 +483,47 @@ def reconcile(old, files, configs, current, state, save=None):
     known = private_tools(state, previous, old.get("bins", {}))
     view = restore(files, pending)
     checks, bins = selection(view, state, previous, known)
+    approved_view = restore(files, {name: approved.get(name) for name in current})
     try:
-        baseline, _ = selection(restore(files, {name: approved.get(name) for name in current}), state, previous, known)
-    except (ValueError, KeyError, subprocess.CalledProcessError, SystemExit):
-        baseline = []
+        baseline, _ = selection(approved_view, state, previous, known)
+        before = {p.parent: json.loads(manifest(approved_view, p)) for p in approved_view if p.name == "package.json"}
+    except (ValueError, KeyError, TypeError, AttributeError, subprocess.CalledProcessError, SystemExit):
+        baseline, before = [], {}
     excluded = [check for check in baseline if not any(same(check, item) for item in previous)]
-    checks = [check for check in checks if not (any(same(check, item) for item in excluded)
-                                                 and not declared(check) & set(own))]
+    checks = [check for check in checks if not any(same(check, item) for item in excluded)]
     checks += [check for check in previous if check[1].startswith("manual:") and check not in checks]
+    update, trusted, needs = {}, old.get("trusted", {}), {}
     if own:
         lost = [check for check in previous if not any(same(check, item) for item in checks)]
         packages = {p.parent: json.loads(manifest(view, p)) for p in view if p.name == "package.json"}
         installed = installed_tools(view, state, known=known)
-        needs = {id(check): [name for name in unavailable(check, packages, installed) if check not in previous
-                             or name not in (tool_name(check[2]), "node")] for check in checks}
+        for check in checks:
+            names = unavailable(check, packages, installed)
+            if check in previous:
+                required = {name for _, name in script_commands(before.get(P(check[0]), {}).get("scripts", {}),
+                                                                 check[2][-1])}
+                names = [name for name in names if name not in (tool_name(check[2]), "node") and name not in required]
+            if names:
+                needs[id(check)] = names
         missing = sorted({name for names in needs.values() for name in names})
         if not lost and not missing:
-            record = {**{name: entry for name, entry in configs.items() if name not in pending},
-                      **{name: entry for name, entry in approved.items() if name in pending}}
-            if save:
-                save(dict(old, configs=record, checks=checks, bins=bins, trusted=remember(old, own, approved)))
+            update = dict(configs={**{name: entry for name, entry in configs.items() if name not in pending},
+                                   **{name: entry for name, entry in approved.items() if name in pending}},
+                          checks=checks, bins=bins)
+            trusted = remember(old, own, approved)
             added = [show(check) for check in checks if check not in previous]
             names = listing(map(plain, own))
             print(f"fuselier: approved new checks from your {names} change: {', '.join(added)}" if added else
                   f"fuselier: approved your {names} change. The approved checks stay the same.", flush=True)
             run = checks
         else:
-            run = [check for check in checks if check in previous and not needs[id(check)]]
+            run = [check for check in checks if check in previous and id(check) not in needs]
     else:
         run = previous
     if own and (lost or missing) or broken:
-        if save:
-            save(dict(old, trusted=remember(old, [*own, *broken], configs)))
+        trusted = remember(dict(old, trusted=trusted), [*(own if lost or missing else ()), *broken], configs)
+    if save and (update or trusted != old.get("trusted", {})):
+        save(dict(old, **update, trusted=trusted))
     reasons = []
     if foreign:
         reasons.append(f"the {listing(map(plain, sorted(foreign)))} change came with a commit, pull or merge, "
@@ -503,16 +532,17 @@ def reconcile(old, files, configs, current, state, save=None):
         reasons.append(f"approving your {listing(map(plain, own))} change would drop "
                        + listing(f"the check {show(check)}" for check in lost))
     elif own and missing:
-        reasons.append(f"your {listing(map(plain, own))} change needs {listing(missing)}, which "
+        blamed = sorted({name for check in checks if id(check) in needs for name in declared(check) & set(own)}) or own
+        reasons.append(f"your {listing(map(plain, blamed))} change needs {listing(missing)}, which "
                        f"{'is' if len(missing) == 1 else 'are'} not installed")
     if broken:
         reasons.append("fuselier cannot read your " + listing(f"{plain(name)} ({error})" for name, error in broken.items()))
-    skipped = [check for check in run if defined_by(check) in pending]
-    run = [check for check in run if check not in skipped]
+    run = [check for check in run if defined_by(check) not in pending]
     if reasons:
         tail = (f" To review, run: {advice()}" if foreign or lost or missing else " Fix the file and commit again.")
         kept = sorted(name for name, entry in pending.items() if entry)
         left = sorted(name for name, entry in pending.items() if not entry)
+        skipped = [check for check in previous if check not in run]
         print("fuselier: new checks wait for review because " + "; ".join(reasons) + ". The approved checks still run"
               + " and".join([*([f" with the approved {listing(map(plain, kept))}"] if kept else []),
                               *([f" without the new {listing(map(plain, left))}"] if left else [])])
@@ -624,7 +654,7 @@ def check_environment():
     return env
 
 
-def run(jobs, dest, retry, bins):
+def run(jobs, dest, retry, bins, restored=()):
     if not jobs:
         print("fuselier: built-in only. No applicable project checks ran.")
         return
@@ -641,9 +671,12 @@ def run(jobs, dest, retry, bins):
         except subprocess.TimeoutExpired:
             fail(f"{argv[0]!r} exceeded the 80 second development budget. Review this check and retry.")
         if result.returncode:
-            advice = "Fix, stage the corrected files and retry check" if retry == "check" else "Fix and retry work"
-            print(f"fuselier: {argv[0]!r} failed ({result.returncode}). {advice}.",
+            hint = "Fix, stage the corrected files and retry check" if retry == "check" else "Fix and retry work"
+            print(f"fuselier: {argv[0]!r} failed ({result.returncode}). {hint}.",
                   file=sys.stderr)
+            if kept := sorted(name for name, entry in dict(restored).items() if entry):
+                print(f"fuselier: this check ran with the approved {listing(map(plain, kept))}, which may not match "
+                      f"the pulled code. To review the waiting changes, run: {advice()}", file=sys.stderr)
             if retry == "work":
                 print("fuselier: command output cannot establish a recurring cause. Add a focused regression test.",
                       file=sys.stderr)
@@ -875,7 +908,8 @@ def working_check(approval, store, history=None, retry=(), state=None):
     view = {**{path: info for path, info in files.items() if path not in restored},
             **{path: entry for path, entry in restored.items() if entry}}
     jobs, covered = applicable(view, changed, approval)
-    snapshot = view if jobs else [p for p in changed if p in files and p.suffix in approval["learn"]]
+    learnable = changed - restored.keys()
+    snapshot = view if jobs else [p for p in learnable if p in view and p.suffix in approval["learn"]]
     with tempfile.TemporaryDirectory(prefix="fuselier-work-") if jobs or snapshot else nullcontext() as tmp:
         dest = Path(tmp) if tmp else None
         directories = {dest}
@@ -893,9 +927,9 @@ def working_check(approval, store, history=None, retry=(), state=None):
             if (restored[path][0] == "100755") if path in restored else files[path][3] & stat.S_IXUSR:
                 target.chmod(0o700)
         if approval["learn"]:
-            saved, folders, resolved = regression_checks(store, approval["learn"], files, changed, dest, covered)
+            saved, folders, resolved = regression_checks(store, approval["learn"], view, learnable, dest, covered)
         repairs = {}
-        for path in sorted(changed & files.keys()):
+        for path in sorted(learnable & view.keys()):
             tool = approval["formatters"].get(str(path.parent), {}).get(path.suffix)
             if tool and (is_config(path) or path.name.lower().endswith(("_test.go", "_test.sh", ".test.sh"))
                          or path.name.lower().startswith("test")):
@@ -917,7 +951,7 @@ def working_check(approval, store, history=None, retry=(), state=None):
                 repairs[path] = original, fixed
                 (dest / path).write_bytes(fixed)
         if repairs:
-            run(jobs, dest, "work", approval.get("bins", {}))
+            run(jobs, dest, "work", approval.get("bins", {}), pending)
             for path, (_, fixed) in repairs.items():
                 if (dest / path).read_bytes() != fixed:
                     fail(f"{path}: project command changed the proposal. Review manually.")
@@ -928,7 +962,7 @@ def working_check(approval, store, history=None, retry=(), state=None):
             history.clear()
             history[head] = current
         print("fuselier: working files checked for conflict markers.")
-        run(jobs, dest, "work", approval.get("bins", {}))
+        run(jobs, dest, "work", approval.get("bins", {}), pending)
     if (head, files) != working_state():
         fail("working files changed during checks. Retry work on the latest edits.")
     if approval["learn"] and resolved:
@@ -938,8 +972,8 @@ def working_check(approval, store, history=None, retry=(), state=None):
         for path, rule in resolved:
             if len(rule["fixed"]) == 2:
                 print(f"fuselier: learned {RULES[path.suffix]} check for {path.parent} after two verified corrections.")
-                siblings = {p for p in changed - covered if p.parent == path.parent and p.suffix == path.suffix}
-                regression_checks(store, approval["learn"], files, siblings, Path.cwd())
+                siblings = {p for p in learnable - covered if p.parent == path.parent and p.suffix == path.suffix}
+                regression_checks(store, approval["learn"], view, siblings, Path.cwd())
     if jobs:
         print(f"fuselier: {len(jobs)} project command(s) exited successfully.")
 
@@ -1138,6 +1172,8 @@ def watch(receipt, approved, store, target, launcher_data):
             if receipt.read_bytes() != approved:
                 continue
             if registration(common) != receipt.parent or target.read_bytes() != launcher_data:
+                if receipt.read_bytes() != approved:
+                    continue
                 fail("clone or approval changed. Review setup and restart watch.")
             try:
                 working_check(json.loads(approved), store, history, state=current)
@@ -1738,7 +1774,9 @@ def main(argv=None, confirm=None):
             fail("Python version changed. Review setup again before using learned checks.")
         if action != "check":
             if not old.get("dev"):
-                fail(f"development checks are not approved for this clone. To approve them, run: {advice()}")
+                rerun = advice()
+                fail("development checks are not approved for this clone. To approve them, run: "
+                     + rerun + (" --dev" if rerun.endswith((" enable", " manual")) else ""))
             if action == "watch":
                 watch(receipt, old_data, store, target, old_hook)
             elif action == "feedback" and mode == "Balanced":
@@ -1772,6 +1810,8 @@ def main(argv=None, confirm=None):
     if action == "check":
         if configs != old["configs"]:
             def save(new):
+                if {str(p): list(entry) for p, entry in index().items() if is_config(p)} != configs:
+                    fail("staged configuration changed during review. Stage your changes and retry check.")
                 data = json.dumps(new, sort_keys=True).encode()
                 write(receipt, data, 0o600, old_data)
                 write(target, launcher(runner, data), 0o700, old_hook)
@@ -1781,16 +1821,16 @@ def main(argv=None, confirm=None):
                 if configs.get(name) != old["configs"].get(name)}, state, save)
             view = restore(files, pending)
         else:
-            view = files
+            view, pending = files, {}
         changed = set(paths(git("diff", "--cached", "--name-only", "--no-renames", "--no-ext-diff",
                                 "--no-textconv", "--ignore-submodules=none", "-z")))
         if old.get("learn"):
-            regression_checks(store, old["learn"], files, changed)
+            regression_checks(store, old["learn"], view, {p for p in changed if str(p) not in pending})
         jobs, _ = applicable(view, changed, old)
         with tempfile.TemporaryDirectory(prefix="fuselier-") as tmp:
             if jobs:
                 export_index(view, Path(tmp))
-            run(jobs, Path(tmp), "check", old.get("bins", {}))
+            run(jobs, Path(tmp), "check", old.get("bins", {}), pending)
             if jobs:
                 print(f"fuselier: {len(jobs)} project command(s) exited successfully.")
         return
