@@ -62,7 +62,7 @@ Project checks need Python 3.11+. If it is missing, the summary offers to instal
 
 The installer finds the project's tests and linters, installs missing required tools and connects completion hooks for Claude Code and Codex. It keeps an existing pre-commit hook or custom hooks path and prints the line to add to your own hook. The project inherits the global level. Completion hooks reformat the client's settings file and leave other entries in place. Restart the client and review its hook permissions.
 
-When you or your agent later add a `Makefile` target or a `package.json` script, the next commit approves and runs it. fuselier prints one line, such as `fuselier: approved new checks from your Makefile change: make -f Makefile test`. A failing check still blocks the commit, but the change itself never does. A change that arrives with a pull or merge is not approved automatically. The previously approved checks still run, except those the changed file defines, and one line gives the command that reviews the new ones.
+When you or your agent later add a `Makefile` target or a `package.json` script, the next commit usually approves and runs it. fuselier prints one line, such as `fuselier: approved new checks from your Makefile change: make -f Makefile test`. A failing check still blocks the commit, but the change itself never does. Some changes wait for review instead: a file that arrived with a pull, merge or other Git operation, a change that would drop an approved check, a change that needs a tool that is not installed, and a file fuselier cannot read. The approved checks still run. A pulled or unreadable file is replaced by its approved version for them. One line names the waiting files and the command that reviews them.
 
 ## Customize
 
