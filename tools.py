@@ -23,9 +23,7 @@ SYSTEM = {
     "make": (None, "make", "make"),
     "shfmt": (None, "shfmt", "shfmt"),
 }
-JS_TOOLS = {"eslint": "eslint", "tsc": "typescript", "jest": "jest", "vitest": "vitest",
-            "prettier": "prettier", "biome": "@biomejs/biome", "mocha": "mocha",
-            "markdownlint": "markdownlint-cli"}
+JS_TOOLS = q.JS_TOOLS
 WINDOWS = os.name == "nt"
 BIN = "Scripts" if WINDOWS else "bin"
 EXE = ".exe" if WINDOWS else ""
@@ -470,18 +468,11 @@ def scan(state, files, missing=None):
         for d, _, argv, _ in jobs:
             if d != folder or argv[0] != pm:
                 continue
-            task = argv[-1]
-            for key in ("pre" + task, task, "post" + task):
-                if key not in scripts:
-                    continue
-                for part in re.split(r"&&|\|\||[;|]", scripts[key]):
-                    if not part.split():
-                        continue
-                    name = part.split()[0]
-                    if name in JS_TOOLS:
-                        needs[name] = "Required by " + key
-                    elif name not in ("node", pm):
-                        print(f"  Review {name!r} in {key} manually; script dependencies unverified.")
+            for key, name in q.script_commands(scripts, argv[-1]):
+                if name in JS_TOOLS:
+                    needs[name] = "Required by " + key
+                elif name not in ("node", pm):
+                    print(f"  Review {name!r} in {key} manually; script dependencies unverified.")
         for task, candidates in [("lint", ("eslint", "biome")), ("test", ("jest", "mocha", "vitest"))]:
             if task not in scripts and not packages[folder].get("workspaces"):
                 candidate = next((name for name in candidates if any(
@@ -894,7 +885,9 @@ def kept_options(old, state, checks):
                 options.extend(["--format", tool, directory])
             else:
                 lost.append(f"the {tool} repair")
-    lost.extend(f"the check {shlex.join(argv)}" for _, _, argv in q.dropped(old["checks"], checks))
+    for folder, kind, argv in old["checks"]:
+        if not any([folder, kind, argv[1:]] == [f, k, a[1:]] for f, k, a in checks):
+            lost.append(f"the check {shlex.join(argv)}")
     return options, lost
 
 
