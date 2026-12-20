@@ -808,7 +808,11 @@ class Installer(unittest.TestCase):
         output = self.run_installer("\n1\n\n\n\n")
         raw = "https://raw.githubusercontent.com/dimitritholen/fuselier/main/install"
         rerun = (f"irm {raw}.ps1 | iex" if os.name == "nt" else
-                 f"curl -fsSL {raw}.sh | sh" if shutil.which("curl", path=self.env["PATH"]) else f"wget -qO- {raw}.sh | sh")
+                 f"curl -fsSL {raw}.sh | sh" if shutil.which("curl", path=self.env["PATH"]) else
+                 f"wget -q --no-hsts -O- {raw}.sh | sh" if "--no-hsts" in subprocess.run(
+                     [shutil.which("wget", path=self.env["PATH"]), "--help"], stdout=subprocess.PIPE,
+                     stderr=subprocess.STDOUT, text=True).stdout
+                 else f"wget -qO- {raw}.sh | sh")
         self.assertIn(f"\n  {rerun}\n", output)
         self.assertIn("from GitHub (main), in a temporary folder removed after setup", output)
         self.assertNotIn("Checking fuselier origin", output)
@@ -1128,10 +1132,72 @@ class Installer(unittest.TestCase):
         self.assertTrue(hook.is_file() and (state / "approved.json").is_file())
         output = wizard(f"3\n{project}\n4 5\n2\n1\nyes\nyes\n")
         self.assertIn("Project checks - Removed", output)
+        self.assertLess(output.index(f"Commit hook  {hook.resolve()}"), output.index("Type yes to remove"))
+        self.assertNotIn("On-demand launcher", output)
         self.assertNotIn(str(state.name), settings.read_text(encoding="utf-8"))
         self.assertEqual([p.name for p in state.iterdir() if p.name != "level"], [])
         self.assertFalse(hook.exists())
         self.assertIn("No approved checks", wizard(f"3\n{project}\n5\n"))
+
+    def wizard(self, answers):
+        return subprocess.run([sys.executable, "-I", "-S", "-B", str(self.source / "tools.py")], input=answers,
+                              env=self.env, capture_output=True, text=True, encoding="utf-8", cwd=self.home).stdout
+
+    def manual_checks(self, hook=None):
+        project = self.project(hook=hook)
+        self.stage(project, "say.py", "print('say.py ran')\n")
+        subprocess.run([sys.executable, "-X", "utf8", "-I", "-S", str(self.source / "checks.py"), "manual"], cwd=project,
+                       env=self.env, input=json.dumps([".", "*", sys.executable, "say.py"]) + "\n\nyes\n", text=True,
+                       capture_output=True, check=True)
+        return project, next(self.home.glob(".fuselier/*/checks.py")).parent
+
+    def snapshot(self, *folders):
+        return {p: p.read_bytes() for folder in folders for p in sorted(folder.rglob("*")) if p.is_file()}
+
+    def test_wizard_names_the_on_demand_launcher_before_removing_it(self):
+        for hook in (None, "#!/bin/sh\necho own hook\n"):
+            with self.subTest(own_hook=bool(hook)):
+                project, state = self.manual_checks(hook)
+                launcher = (project / ".git/fuselier-pre-commit").resolve()
+                own = project / ".git/hooks/pre-commit"
+                before = self.snapshot(project / ".git", state)
+                output = self.wizard(f"3\n{project}\n5\n\n")
+                self.assertLess(output.index(f"On-demand launcher  {launcher}"), output.index("Type yes to remove"))
+                self.assertLess(output.index(f"Runner copy  {state / 'checks.py'}"), output.index("Type yes to remove"))
+                self.assertNotIn("Commit hook  ", output)
+                self.assertIn("Project checks - Skipped", output)
+                self.assertEqual(self.snapshot(project / ".git", state), before)
+                self.assertIn("Project checks - Removed", self.wizard(f"3\n{project}\n5\nyes\n"))
+                self.assertFalse(launcher.exists())
+                self.assertFalse((state / "checks.py").exists())
+                self.assertEqual(own.read_bytes() if hook else own.exists(), hook.encode() if hook else False)
+                shutil.rmtree(project, onerror=lambda f, p, e: (os.chmod(p, 0o700), f(p)))
+                shutil.rmtree(self.home / ".fuselier")
+
+    def test_wizard_keeps_the_runner_while_a_client_still_runs_it(self):
+        project, state = self.manual_checks()
+        settings = self.home / ".claude/settings.json"
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        entry = json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": f"python {state / 'checks.py'} stop"}]}]}})
+        settings.write_text(entry)
+        output = self.wizard(f"3\n{project}\n5\nyes\n")
+        self.assertIn(f"settings in {settings} still run this project's runner", output)
+        self.assertTrue((state / "checks.py").is_file())
+        self.assertEqual(settings.read_text(), entry)
+        settings.unlink()
+        wizard = subprocess.Popen([sys.executable, "-I", "-S", "-B", str(self.source / "tools.py")], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, env=self.env, cwd=self.home)
+        wizard.stdin.write(f"3\n{project}\n5\n".encode())
+        wizard.stdin.flush()
+        seen = b""
+        while b"Type yes to remove" not in seen:
+            chunk = os.read(wizard.stdout.fileno(), 4096)
+            self.assertTrue(chunk, seen.decode(errors="replace"))
+            seen += chunk
+        settings.write_text(entry)
+        rest = wizard.communicate(b"yes\n", timeout=60)[0].decode(errors="replace")
+        self.assertIn("still run this project's runner", rest)
+        self.assertTrue((state / "checks.py").is_file() and (project / ".git/fuselier-pre-commit").is_file())
 
     def test_completion_hook_allows_letters_and_refuses_shell_characters(self):
         self.assertIn("Hook\tClaude Code: Added", self.apply_with_home("Jos\u00e9 \u6771\u4eac"))

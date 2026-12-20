@@ -1170,19 +1170,41 @@ def onboarding():
             client, path = clients[label]
             step(f"{label} hook at {path}", completion, client, path, state, remove)
 
-    def remove_checks(state):
+    def remove_checks(common, state):
         if not (state / "approved.json").exists():
             return "Skipped. No approved checks for this project"
-        if any(state.glob("*.hook")):
-            return "Skipped. Remove its completion hooks first: Completion hooks, Remove unchanged wizard entries"
-        screen.frame("Remove project checks", 9)
-        print("Removes this project's commit hook, and the runner copy and approval in", state)
-        print("Learning history and the Pi extension for this project go too.")
+
+        def still_used():
+            if any(state.glob("*.hook")):
+                return "Remove its completion hooks first: Completion hooks, Remove unchanged wizard entries"
+            for _, name, path in hook_targets(["claude", "codex"]):
+                if path.is_file() and state.name.lower() in path.read_bytes().decode("utf-8", "replace").lower():
+                    return f"{name} settings in {path} still run this project's runner. Remove that entry yourself first"
+
+        if reason := still_used():
+            return f"Skipped. {reason}"
+        brand = state.parent.name[1:]
+        extension, store = state / f"{brand}.ts", state / "learning.json"
+        target, old, *_, old_extension = q.verified_install(state / "checks.py", state / "approved.json", extension,
+                                                             common / "hooks/pre-commit", common / f"{brand}-pre-commit")
+        rows = [("On-demand launcher" if old["manual"] else "Commit hook", target),
+                ("Runner copy", state / "checks.py"), ("Approval", state / "approved.json")]
+        if old.get("learn") and store.exists():
+            rows.append(("Learning history", store))
+        if old_extension:
+            rows.append(("Pi extension", extension))
+        screen.frame("Remove project checks", len(rows) + 6)
+        print("Removes these files for this project:")
+        for label, path in rows:
+            print(f"  {label}  {path}")
         print()
-        q.note("Remove your own calls to the fuselier launcher first.")
+        q.note("Remove your own calls to the on-demand launcher first." if old["manual"]
+               else "Hooks of your own are not touched.")
         print()
         if screen.ask("Type yes to remove: ", ("Remove", "yes Enter"), ("Cancel", "Enter")) != "yes":
             return "Skipped"
+        if reason := still_used():
+            return f"Skipped. {reason}"
         q.main(["disable"])
         return "Removed"
 
@@ -1230,7 +1252,7 @@ def onboarding():
         if 4 in choices:
             hooks(common, state)
         if 5 in choices:
-            step("Project checks", remove_checks, state)
+            step("Project checks", remove_checks, common, state)
         return launch
     except EOFError:
         results.append("Input ended. Remaining steps skipped.")
