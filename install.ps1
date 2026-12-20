@@ -14,7 +14,7 @@ if ($PSCommandPath -notlike '*\install.ps1') {
         $archive = "$repo/archive/refs/heads/$ref.zip"
         $tmp = Join-Path ([IO.Path]::GetTempPath()) "fuselier-$([Guid]::NewGuid().ToString('N').Substring(0, 12))"
         $protocols = [Net.ServicePointManager]::SecurityProtocol
-        $marker = $env:FUSELIER_ARCHIVE_REF, $env:FUSELIER_ARCHIVE_START
+        $marker = $env:FUSELIER_ARCHIVE_REF, $env:FUSELIER_ARCHIVE_START, $env:FUSELIER_ARCHIVE_POLICY
         try {
             [void][IO.Directory]::CreateDirectory($tmp)
             Write-Host "Downloading fuselier ($ref) from $repo"
@@ -31,10 +31,11 @@ if ($PSCommandPath -notlike '*\install.ps1') {
             }
             $env:FUSELIER_ARCHIVE_REF = $ref
             $env:FUSELIER_ARCHIVE_START = if ($PWD.Provider.Name -eq 'FileSystem') { $PWD.ProviderPath }
+            $env:FUSELIER_ARCHIVE_POLICY = $env:PSExecutionPolicyPreference
             & $shell -NoProfile -ExecutionPolicy Bypass -File "$($dir.FullName)\install.ps1" @args
             if ($LASTEXITCODE) { throw "fuselier setup stopped with exit code $LASTEXITCODE." }
         } finally {
-            $env:FUSELIER_ARCHIVE_REF, $env:FUSELIER_ARCHIVE_START = $marker
+            $env:FUSELIER_ARCHIVE_REF, $env:FUSELIER_ARCHIVE_START, $env:FUSELIER_ARCHIVE_POLICY = $marker
             [Net.ServicePointManager]::SecurityProtocol = $protocols
             Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
         }
@@ -56,7 +57,8 @@ $esc = [char]27
 $off = "$esc[0m"
 $downloaded = $env:FUSELIER_ARCHIVE_REF
 if ($downloaded -and $env:FUSELIER_ARCHIVE_START) { Set-Location -LiteralPath $env:FUSELIER_ARCHIVE_START }
-$env:FUSELIER_ARCHIVE_REF = $env:FUSELIER_ARCHIVE_START = $null
+if ($downloaded) { $env:PSExecutionPolicyPreference = $env:FUSELIER_ARCHIVE_POLICY }
+$env:FUSELIER_ARCHIVE_REF = $env:FUSELIER_ARCHIVE_START = $env:FUSELIER_ARCHIVE_POLICY = $null
 
 function Update-FuselierSize {
     $script:cols = [Console]::WindowWidth
@@ -252,6 +254,12 @@ function Show-FuselierRow([bool]$Focus, [bool]$Checked, [int]$Number, [string]$L
         Write-FuselierRaw "$pad$base$(' ' * 10)$soft$($desc.PadRight($width - 10))$off$esc[K`n"
         $script:used++
     }
+}
+
+function Read-FuselierKey {
+    $ctrlC = [Console]::TreatControlCAsInput
+    [Console]::TreatControlCAsInput = $true
+    try { [Console]::ReadKey($true) } finally { [Console]::TreatControlCAsInput = $ctrlC }
 }
 
 function Restore-FuselierTerminal {
@@ -800,11 +808,11 @@ if ($action -eq 'Install' -and !$customize) {
                 Show-FuselierChoice ($cursor -eq 4) 4 'Customize' 'Choose agents, checks and optional steps yourself'
                 Write-FuselierRaw "$esc[J"
                 Show-FuselierFooter 'Move',$arrows,'Pick','1-4','Select','Enter','Cancel','q'
-                $press = [Console]::ReadKey($true)
+                $press = Read-FuselierKey
                 $key = switch ($press.Key) { UpArrow { 'k' } DownArrow { 'j' } Enter { 'enter' } Escape { 'q' } default { [string]$press.KeyChar } }
                 if ($key -eq 'k') { $cursor = ($cursor + 2) % 4 + 1 }
                 elseif ($key -eq 'j') { $cursor = $cursor % 4 + 1 }
-                elseif ($key -match '^[q\x04\x1a]$') { Clear-FuselierFooter -Leave; Write-FuselierRaw "$esc[?25h"; Write-FuselierLine 'Cancelled. Nothing changed.'; return }
+                elseif ($key -match '^[q\x03\x04\x1a]$') { Clear-FuselierFooter -Leave; Write-FuselierRaw "$esc[?25h"; Write-FuselierLine 'Cancelled. Nothing changed.'; return }
                 elseif ($key -match '^[1-4]$' -or $key -eq 'enter') {
                     if ($key -ne 'enter') { $cursor = [int]$key }
                     if ($cursor -eq 4) { $customize = $true } else { $level = $levels[$cursor - 1][0] }
@@ -1073,7 +1081,7 @@ if ($action -eq 'Install' -and !$customize) {
         Write-FuselierOut "  $rerun" ''
     }
     Write-FuselierLine ''
-    Write-FuselierNote 'More options: rerun the installer with --customize.'
+    Write-FuselierNote 'More options: rerun the installer and choose 4 Customize.'
     return
 }
 
@@ -1106,7 +1114,7 @@ while ($true) {
         Show-FuselierFooter 'Move',$arrows,'Toggle','Space 1-6','Review','Enter','Cancel','q'
     } else { Write-Host 'Up/Down or k/j move | Space or 1-6 toggle | Enter review | q cancel' }
     if ($interactive) {
-        $press = [Console]::ReadKey($true)
+        $press = Read-FuselierKey
         $key = switch ($press.Key) {
             UpArrow { 'k' }
             DownArrow { 'j' }
@@ -1117,7 +1125,7 @@ while ($true) {
     } else {
         $key = [Console]::ReadLine()
     }
-    if ($null -eq $key -or $key -match '^[q\x04\x1a]$') { Clear-FuselierFooter -Leave; Write-FuselierLine 'Cancelled. Profiles unchanged.'; return }
+    if ($null -eq $key -or $key -match '^[q\x03\x04\x1a]$') { Clear-FuselierFooter -Leave; Write-FuselierLine 'Cancelled. Profiles unchanged.'; return }
     if ($key.Length -eq 0) {
         if (!$selected.Count -and $action -eq 'Uninstall') { Clear-FuselierFooter -Leave; Write-FuselierLine 'No profiles selected. Nothing changed.'; return }
         if (!$selected[6] -or $selected.Count -gt 1) { break }

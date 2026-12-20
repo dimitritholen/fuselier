@@ -1,4 +1,5 @@
 #!/bin/sh
+{
 set -eu
 
 fuselier_install() {
@@ -1201,7 +1202,7 @@ EOF
         ui_out '' "  $rerun"
     fi
     ui_blank
-    note 'More options: rerun the installer with --customize.'
+    note 'More options: rerun the installer and choose 4 Customize.'
     exit 0
 fi
 
@@ -1412,3 +1413,4 @@ fuselier() {
 }
 
 fuselier "$@"
+}

@@ -597,6 +597,15 @@ class Installer(unittest.TestCase):
         self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
+    def test_docs_name_the_clone_folder_for_every_local_installer_command(self):
+        local = re.compile(r"`(sh |\.\\)(un)?install\.(sh|ps1)")
+        repo = Path(__file__).resolve().parent
+        for name in ("README.md", "PRINCIPLES.md"):
+            for sentence in re.split(r"(?<=[.!?])\s+", (repo / name).read_text(encoding="utf-8")):
+                if local.search(sentence):
+                    with self.subTest(name=name, sentence=sentence[:60]):
+                        self.assertIn("clone's own folder", sentence)
+
     def test_plain_when_piped(self):
         output = self.run_installer("\n1\n\n\n\n")
         for line in ("How should fuselier work with you?", "Review and confirm", "Continue? [Y/n] ", "Setup finished",
@@ -719,15 +728,22 @@ class Installer(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "POSIX one-liner")
     def test_truncated_one_liner_runs_nothing(self):
         log = self.offline_download("curl")
-        env = dict(self.env, PATH=self.sandbox(tools=(*self.SHELL, "tar", "gzip", "cp")), TMPDIR=str(self.tmp))
+        env = dict(self.env, PATH=self.sandbox(tools=(*self.SHELL, "tar", "gzip", "cp", "bash")), TMPDIR=str(self.tmp))
         data = (self.source / "install.sh").read_bytes()
-        last = data.rstrip(b"\n").rsplit(b"\n", 1)[0] + b"\n"
-        self.assertEqual(data[len(last):], b'fuselier "$@"\n')
-        for cut in (len(data) // 4, len(data) // 2, len(data) * 3 // 4, len(last), len(data) - 3):
-            with self.subTest(cut=cut):
-                result = subprocess.run(["sh"], input=data[:cut], env=env, capture_output=True, cwd=self.home)
-                self.assertEqual(result.stdout, b"")
-                self.assertRegex(result.stderr.decode(), re.compile(r"\A\Z|syntax error|unexpected|unterminated", re.I))
+        self.assertTrue(data.startswith(b"#!/bin/sh\n{\n"))
+        self.assertTrue(data.endswith(b'\nfuselier "$@"\n}\n'))
+        lines = [n for n in range(len(data)) if data[n - 1:n] == b"\n"]
+        tail = len(data) - len(b'fuselier "$@"\n}\n') - 1
+        cuts = sorted({*lines[3::40], *range(tail, len(data) - 1)})
+        shells = ["sh"] + (["bash"] if shutil.which("bash", path=env["PATH"]) and os.name != "nt" else [])
+        for shell in shells:
+            for cut in cuts:
+                with self.subTest(shell=shell, cut=cut):
+                    result = subprocess.run([shell, "-s", "--", "--uninstall"], input=data[:cut], env=env,
+                                            capture_output=True, cwd=self.home)
+                    self.assertEqual(result.stdout, b"")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertRegex(result.stderr.decode(), re.compile(r"syntax error|unexpected|unterminated", re.I))
         self.assertFalse(log.exists())
         self.assertEqual(self.home_entries(), [])
 
@@ -773,6 +789,19 @@ class Installer(unittest.TestCase):
         self.assertNotIn("Project folder: ", output)
         self.assertIn("Team [1] project", output)
         self.assertIn("Cancelled. Nothing changed.", output)
+
+    @unittest.skipUnless(os.name == "nt", "PowerShell one-liner")
+    def test_downloaded_copy_starts_its_tools_with_the_callers_execution_policy(self):
+        log = self.home.parent / "policy.log"
+        (self.source / "tools.py").write_text(
+            f"import os\nopen({str(log)!r}, 'a').write(os.environ.get('PSExecutionPolicyPreference', '-') + '\\n')\n")
+        self.env.pop("PSExecutionPolicyPreference", None)
+        for policy in ("", "RemoteSigned"):
+            with self.subTest(policy=policy):
+                log.unlink(missing_ok=True)
+                self.env.update(FUSELIER_ARCHIVE_REF="main", FUSELIER_ARCHIVE_POLICY=policy)
+                self.assertIn("Verified Python 3.11+", self.run_installer("\n1\n", "--customize"))
+                self.assertEqual(log.read_text(), (policy or "-") + "\n")
 
     def test_downloaded_copy_prints_the_one_liner(self):
         self.env["FUSELIER_ARCHIVE_REF"] = "main"
@@ -1078,6 +1107,31 @@ class Installer(unittest.TestCase):
         self.assertIn("Removed", review)
         self.assertEqual(self.codex_entry(), [])
         self.assertEqual(list(self.home.glob(".fuselier/*/codex-*.hook")), [])
+
+    def test_wizard_removes_project_checks_after_their_completion_hooks(self):
+        project = self.project()
+        self.stage(project, "say.py", "print('say.py ran')\n")
+        self.enable_check(project, sys.executable)
+        state = next(self.home.glob(".fuselier/*/checks.py")).parent
+        hook = project / ".git/hooks/pre-commit"
+        settings = self.home / ".claude/settings.json"
+
+        def wizard(answers):
+            return subprocess.run([sys.executable, "-I", "-S", "-B", str(self.source / "tools.py")], input=answers,
+                                  env=self.env, capture_output=True, text=True, encoding="utf-8", cwd=self.home).stdout
+
+        self.assertIn("Added", wizard(f"3\n{project}\n4\n1\n1\nyes\n"))
+        self.assertIn(str(state.name), settings.read_text(encoding="utf-8"))
+        self.assertIn("Remove its completion hooks first", wizard(f"3\n{project}\n5\n"))
+        self.assertTrue(hook.is_file() and (state / "checks.py").is_file())
+        self.assertIn("Project checks - Skipped", wizard(f"3\n{project}\n5\n\n"))
+        self.assertTrue(hook.is_file() and (state / "approved.json").is_file())
+        output = wizard(f"3\n{project}\n4 5\n2\n1\nyes\nyes\n")
+        self.assertIn("Project checks - Removed", output)
+        self.assertNotIn(str(state.name), settings.read_text(encoding="utf-8"))
+        self.assertEqual([p.name for p in state.iterdir() if p.name != "level"], [])
+        self.assertFalse(hook.exists())
+        self.assertIn("No approved checks", wizard(f"3\n{project}\n5\n"))
 
     def test_completion_hook_allows_letters_and_refuses_shell_characters(self):
         self.assertIn("Hook\tClaude Code: Added", self.apply_with_home("Jos\u00e9 \u6771\u4eac"))
